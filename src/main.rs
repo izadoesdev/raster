@@ -1,4 +1,5 @@
 mod graphics;
+mod remote;
 mod stats;
 
 use gpui::{prelude::*, *};
@@ -114,8 +115,8 @@ impl Column {
             Self::Name => None,
             Self::Cpu => u.cpu,
             Self::Memory => Some(u.memory as f64),
-            Self::Disk => u.disk.map(|[a, b]| (a + b) as f64),
-            Self::Network => u.network.map(|[a, b]| (a + b) as f64),
+            Self::Disk => u.disk.map(|[a, b]| a as f64 + b as f64),
+            Self::Network => u.network.map(|[a, b]| a as f64 + b as f64),
         }
     }
 
@@ -284,6 +285,7 @@ impl History {
 }
 
 struct Raster {
+    device: Option<remote::Device>,
     focus: FocusHandle,
     icons: Icons,
     plots: [ChartDrag; 4],
@@ -305,10 +307,21 @@ struct Raster {
 }
 
 impl Raster {
+    fn sortable(&self, column: Column) -> bool {
+        self.device
+            .as_ref()
+            .is_none_or(|d| column != Column::Network && !(d.windows && column == Column::Disk))
+    }
+
     fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let focus = cx.focus_handle();
         focus.focus(window);
+        window.on_window_should_close(cx, |_, cx| {
+            cx.hide();
+            false
+        });
         Self {
+            device: None,
             focus,
             icons: Icons::default(),
             plots: METRICS.map(|metric| ChartDrag {
@@ -318,7 +331,7 @@ impl Raster {
             motion: true,
             error: None,
             history: History::default(),
-            sampling: Some(Self::sample(cx)),
+            sampling: Some(Self::sample(None, cx)),
             filter: Filter::All,
             query: String::new(),
             searching: false,
@@ -333,10 +346,45 @@ impl Raster {
         }
     }
 
-    fn sample(cx: &mut Context<Self>) -> Task<()> {
+    fn devices(&self, add: bool, cx: &mut Context<Self>) {
+        let current = self.device.clone();
+        // Let AppKit run the menu outside GPUI's input dispatch.
+        cx.spawn(async move |view, cx| {
+            let Some(device) = remote::choose(current.as_ref(), add) else {
+                return;
+            };
+            let _ = view.update(cx, |v, cx| {
+                if device != v.device {
+                    v.device = device;
+                    v.history = History::default();
+                    v.rows.clear();
+                    v.expanded.clear();
+                    v.cursor = None;
+                    v.scroll = UniformListScrollHandle::default();
+                    v.query.clear();
+                    v.filter = Filter::All;
+                    if !v.sortable(v.sort) {
+                        v.sort = Column::Memory;
+                    }
+                } else if v.error.is_none() && v.sampling.is_some() {
+                    return;
+                }
+                v.searching = false;
+                v.error = None;
+                v.sampling = Some(Self::sample(v.device.clone(), cx));
+                v.menu_status();
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn sample(device: Option<remote::Device>, cx: &mut Context<Self>) -> Task<()> {
         cx.spawn(async move |view, cx| {
             let mut previous = None;
+            let mut session = None;
             let mut deadline = Instant::now();
+            let mut retry = 2;
             loop {
                 // Anchor readings to the same second grid even when macOS coalesces timers.
                 let now = Instant::now();
@@ -347,48 +395,119 @@ impl Raster {
                 } else {
                     deadline + Duration::from_secs(1)
                 };
-                let next = cx.background_executor().timer(deadline - now);
+                let next = device
+                    .is_none()
+                    .then(|| cx.background_executor().timer(deadline - now));
+                let host = device.clone();
+                let connection = session.take();
                 let result = cx
                     .background_executor()
                     .spawn(async move {
-                        Sample::collect(previous.as_ref()).map(|current| {
-                            let report = current.report(previous.as_ref());
-                            (current, report)
-                        })
+                        let (connection, current) = match host {
+                            Some(host) => host.sample(connection).await?,
+                            None => (
+                                None,
+                                Sample::collect(previous.as_ref())
+                                    .map_err(remote::Failure::Retry)?,
+                            ),
+                        };
+                        let report = current.report(previous.as_ref());
+                        Ok((connection, current, report))
                     })
                     .await;
+                let stopped = matches!(result, Err(remote::Failure::Stop(_)));
                 previous = None;
                 if view
                     .update(cx, |v, cx| {
                         match result {
-                            Ok((sample, report)) => {
+                            Ok((connection, sample, report)) => {
+                                session = connection;
+                                retry = 2;
                                 previous = Some(sample);
                                 if report.system.cpu.is_none() && v.history.current().is_some() {
                                     return;
                                 }
                                 v.history.record(report);
                                 let recovered = v.error.take().is_some();
+                                v.menu_status();
                                 if v.history.selected.is_none() {
                                     v.rebuild(false);
                                 } else if !recovered {
                                     return;
                                 }
                             }
-                            Err(reason) => v.error = Some(reason),
+                            Err(remote::Failure::Stop(reason) | remote::Failure::Retry(reason)) => {
+                                if stopped {
+                                    v.sampling = None;
+                                }
+                                v.error = Some(reason);
+                                v.menu_status();
+                            }
                         }
                         cx.notify();
                     })
                     .is_err()
+                    || stopped
                 {
                     break;
                 }
                 if previous.is_none() {
-                    cx.background_executor().timer(Duration::from_secs(2)).await;
-                } else {
+                    cx.background_executor()
+                        .timer(Duration::from_secs(retry))
+                        .await;
+                    if device.is_some() {
+                        retry = (retry * 2).min(30);
+                    }
+                } else if let Some(next) = next {
                     next.await;
                 }
             }
         })
+    }
+
+    fn status(&self) -> (&'static str, u32) {
+        if self.error.is_some() {
+            (
+                if self.sampling.is_some() {
+                    "Retrying"
+                } else {
+                    "Offline"
+                },
+                0xff8d89,
+            )
+        } else if self.sampling.is_none() {
+            ("Paused", 0xffb869)
+        } else if self.history.current().is_none() {
+            (
+                if self.device.is_some() {
+                    "Connecting"
+                } else {
+                    "Starting"
+                },
+                MUTED,
+            )
+        } else {
+            ("Live", GREEN)
+        }
+    }
+
+    fn menu_status(&self) {
+        let name = self.device.as_ref().map_or("Mac", |d| d.target.as_str());
+        let latest = self
+            .history
+            .incoming
+            .back()
+            .or_else(|| self.history.frames.back());
+        if self.sampling.is_some()
+            && self.error.is_none()
+            && let Some(r) = latest
+            && let Some(cpu) = r.system.cpu
+        {
+            let ram = 100. * r.system.memory as f64 / r.machine.ram as f64;
+            graphics::menu_status(name, &format!("CPU {cpu:.0}%  RAM {ram:.0}%"));
+        } else {
+            graphics::menu_status(name, self.status().0);
+        }
     }
 
     fn detail(&self, detail: Detail) -> String {
@@ -396,15 +515,21 @@ impl Raster {
             (Detail::Pause, _) if self.history.selected.is_some() => {
                 "Return to live  ·  Space".into()
             }
+            (Detail::Pause, _) if self.error.is_some() && self.sampling.is_none() => {
+                "Reconnect  ·  Space".into()
+            }
             (Detail::Pause, _) => if self.sampling.is_none() {
                 "Resume  ·  Space"
             } else {
                 "Pause  ·  Space"
             }
             .into(),
+            (_, None) if self.device.is_some() => "Connecting over SSH…".into(),
             (_, None) => "Reading system usage…".into(),
             (Detail::Chart(m), Some(r)) => {
-                let meaning = if m == Column::Memory {
+                let meaning = if m == Column::Memory && self.device.is_some() {
+                    "Physical memory in use".into()
+                } else if m == Column::Memory {
                     match r.machine.pressure() {
                         Pressure::Normal => "Normal pressure · macOS is managing RAM efficiently",
                         Pressure::Warning => "Memory pressure is rising",
@@ -415,7 +540,11 @@ impl Raster {
                 } else {
                     m.detail(r.system)
                 };
-                format!("{meaning}\nDrag to rewind or use ← →")
+                if !self.sortable(m) {
+                    format!("{meaning}\nDevice total only · Drag to rewind")
+                } else {
+                    format!("{meaning}\nDrag to rewind or use ← →")
+                }
             }
             (Detail::Cell(index, m), Some(r)) => {
                 let Some(&(i, j)) = self.rows.get(index) else {
@@ -429,6 +558,9 @@ impl Raster {
                     }
                     let p = p.unwrap_or(&g.members[0]);
                     return format!("{}  ·  PID {}", p.name(), p.pid);
+                }
+                if self.device.is_some() && m == Column::Memory {
+                    return "Resident memory · shared pages may count in multiple processes".into();
                 }
                 let mut value = m.detail(p.map_or(g.usage, |p| p.usage));
                 if p.is_none() && g.partial(m) {
@@ -539,6 +671,9 @@ impl Raster {
     }
 
     fn order(&mut self, column: Column, cx: &mut Context<Self>) {
+        if !self.sortable(column) {
+            return;
+        }
         self.descending = if self.sort == column {
             !self.descending
         } else {
@@ -557,10 +692,13 @@ impl Raster {
             self.rebuild(true);
         }
         if self.sampling.is_none() {
-            self.sampling = Some(Self::sample(cx));
+            self.error = None;
+            self.sampling = Some(Self::sample(self.device.clone(), cx));
         } else if !inspecting {
             self.sampling = None;
+            self.error = None;
         }
+        self.menu_status();
         self.searching = false;
         cx.notify();
     }
@@ -571,7 +709,7 @@ impl Raster {
         {
             return;
         }
-        if self.sort != metric || self.history.selected.is_none() {
+        if self.sortable(metric) && (self.sort != metric || self.history.selected.is_none()) {
             self.sort = metric;
             self.descending = metric != Column::Name;
         }
@@ -686,25 +824,21 @@ impl Raster {
 
     fn title(&self, compact: bool, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let fullscreen = window.is_fullscreen();
+        let device = self
+            .device
+            .as_ref()
+            .map_or("This Mac", |d| d.target.as_str());
         let time = self.history.time();
         let inspecting = time.is_some();
-        let (status, color) = if let Some(t) = time.as_deref() {
-            (t, SECONDARY)
-        } else if self.sampling.is_none() {
-            ("Paused", 0xffb869)
-        } else if self.error.is_some() {
-            ("Retrying", 0xff8d89)
-        } else if self.history.current().is_none() {
-            ("Starting", MUTED)
-        } else {
-            ("Live", GREEN)
-        };
+        let (status, color) = time
+            .as_deref()
+            .map_or_else(|| self.status(), |t| (t, SECONDARY));
         line()
             .h(px(45.))
             .child(readout(Some(if inspecting {
                 format!("Raster, history at {status}. Space returns to live.")
             } else {
-                format!("Raster, {status}")
+                format!("Raster, {device}, {status}. Command D switches devices.")
             })))
             .flex_none()
             .pl(px(if fullscreen { 14. } else { 85. }))
@@ -712,15 +846,52 @@ impl Raster {
             .justify_between()
             .child(
                 line()
-                    .gap(px(12.))
+                    .gap(px(if compact { 6. } else { 10. }))
+                    .min_w_0()
+                    .pr(px(6.))
                     .when(!fullscreen, |d| {
                         d.child(div().w(px(1.)).h(px(14.)).bg(rgb(BORDER)))
                     })
+                    .when(!compact, |d| {
+                        d.child(
+                            div()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_size(px(15.))
+                                .child("Raster"),
+                        )
+                    })
                     .child(
-                        div()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_size(px(15.))
-                            .child("Raster"),
+                        line()
+                            .id("devices")
+                            .min_w_0()
+                            .max_w(px(265.))
+                            .h(px(25.))
+                            .gap(px(6.))
+                            .px(px(7.))
+                            .rounded(px(5.))
+                            .bg(rgb(0x252629))
+                            .border_1()
+                            .border_color(rgb(0x36373a))
+                            .cursor_pointer()
+                            .hover(|s| s.bg(rgb(0x34363a)))
+                            .on_click(cx.listener(|v, _, _, cx| v.devices(false, cx)))
+                            .child(self.icons.get(
+                                if self.device.is_some() {
+                                    "desktopcomputer"
+                                } else {
+                                    "laptopcomputer"
+                                },
+                                15.,
+                                SECONDARY,
+                            ))
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_size(px(12.))
+                                    .child(device.to_owned()),
+                            )
+                            .child(self.icons.get("chevron.down", 10., SECONDARY)),
                     )
                     .when(!compact, |d| {
                         d.when_some(self.history.current(), |d, r| {
@@ -730,7 +901,10 @@ impl Raster {
                                     .text_size(px(12.))
                                     .child(format!(
                                         "{}  ·  {} cores",
-                                        r.machine.chip(),
+                                        self.device.as_ref().map_or_else(
+                                            || r.machine.chip(),
+                                            |d| if d.windows { "Windows" } else { "Linux" }
+                                        ),
                                         r.machine.cores
                                     )),
                             )
@@ -740,6 +914,7 @@ impl Raster {
             .child(
                 line()
                     .gap(px(9.))
+                    .flex_none()
                     .child(if inspecting {
                         self.icons.get("clock.arrow.circlepath", 14., color)
                     } else {
@@ -811,7 +986,9 @@ impl Raster {
             *sample = (*sample / max).min(1.);
         }
         let memory = report.filter(|_| metric == Column::Memory);
-        let pressure = memory.map(|r| r.machine.pressure());
+        let pressure = memory
+            .filter(|_| self.device.is_none())
+            .map(|r| r.machine.pressure());
         let mut warnings = Vec::new();
         if memory.is_some() {
             for (i, r) in frames.iter().enumerate() {
@@ -823,7 +1000,14 @@ impl Raster {
         }
         let unit = memory.map_or_else(
             || unit.to_owned(),
-            |r| format!("/ {:.0} GB", r.machine.ram as f64 / GIB),
+            |r| {
+                let gb = r.machine.ram as f64 / GIB;
+                if self.device.is_some() && gb < 10. {
+                    format!("/ {gb:.1} GB")
+                } else {
+                    format!("/ {gb:.0} GB")
+                }
+            },
         );
         let live = self.motion && self.sampling.is_some() && self.history.selected.is_none();
         let text = format!("{value} {unit}");
@@ -844,7 +1028,7 @@ impl Raster {
             .border_color(rgb(0x35363a))
             .shadow(shadow())
             .overflow_hidden()
-            .cursor_pointer()
+            .when(self.sortable(metric), |d| d.cursor_pointer())
             .hover(|s| s.bg(rgb(0x222326)).border_color(rgb(0x4a4b50)))
             .on_click(cx.listener(move |v, _, _, cx| v.order(metric, cx)))
             .when(samples.len() > 1, |d| {
@@ -916,12 +1100,18 @@ impl Raster {
     }
 
     fn toolbar(&self, narrow: bool, window: &mut Window, cx: &mut Context<Self>) -> Div {
+        let remote = self.device.is_some();
         let tabs = [
             (Filter::All, "All"),
-            (Filter::Apps, "Apps"),
-            (Filter::Background, "Background"),
+            (Filter::Apps, if remote { "User" } else { "Apps" }),
+            (
+                Filter::Background,
+                if remote { "System" } else { "Background" },
+            ),
         ];
-        let widths = if narrow {
+        let widths = if remote {
+            [40., 49., 66.]
+        } else if narrow {
             [35., 47., 89.]
         } else {
             [41., 54., 98.]
@@ -1227,7 +1417,7 @@ impl Raster {
                     })
                     .child(name.to_owned()),
             )
-            .when(multi || child.is_some(), |d| {
+            .when(multi || child.is_some() || self.device.is_some(), |d| {
                 d.child(
                     div()
                         .text_size(px(11.))
@@ -1235,6 +1425,8 @@ impl Raster {
                         .text_color(rgb(MUTED))
                         .child(if multi {
                             group.members.len().to_string()
+                        } else if child.is_none() {
+                            format!("PID {pid}")
                         } else {
                             pid.to_string()
                         }),
@@ -1328,13 +1520,15 @@ impl Raster {
             .when_some(self.history.current(), |d, r| {
                 let m = r.machine;
                 let count = r.groups.iter().filter(|g| g.app).count();
-                let status = if !r.network_ok {
+                let status = if !r.network_ok && self.device.is_none() {
                     "App network unavailable".into()
                 } else if !self.query.is_empty() || self.filter != Filter::All {
                     let n = self.rows.iter().filter(|(_, j)| j.is_none()).count();
                     format!("{n} {}", if n == 1 { "result" } else { "results" })
                 } else if compact {
                     format!("{} processes", r.count)
+                } else if self.device.is_some() {
+                    format!("{} groups   ·   {} processes", r.groups.len(), r.count)
                 } else {
                     format!("{count} apps   ·   {} processes", r.count)
                 };
@@ -1379,7 +1573,19 @@ impl Raster {
     }
 }
 
-actions!(raster, [Quit, Close, Hide, Minimize, Find, TogglePause]);
+actions!(
+    raster,
+    [
+        Quit,
+        Close,
+        Hide,
+        Minimize,
+        Find,
+        TogglePause,
+        Devices,
+        AddDevice
+    ]
+);
 
 impl Render for Raster {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1388,7 +1594,11 @@ impl Render for Raster {
         let compact = w < 700.;
         let narrow = w < 540.;
         let columns: &'static [Column] = if !compact {
-            &METRICS
+            match &self.device {
+                None => &METRICS,
+                Some(d) if d.windows => &METRICS[..2],
+                Some(_) => &METRICS[..3],
+            }
         } else if self.sort == Column::Network {
             &[Column::Memory, Column::Network]
         } else if self.sort == Column::Disk {
@@ -1413,7 +1623,7 @@ impl Render for Raster {
             .text_size(px(13.))
             .whitespace_nowrap()
             .track_focus(&self.focus)
-            .on_action(|_: &Close, w, _| w.remove_window())
+            .on_action(|_: &Close, _, cx| cx.hide())
             .on_action(|_: &Minimize, w, _| w.minimize_window())
             .on_action(cx.listener(|v, _: &Find, _, cx| {
                 v.searching = true;
@@ -1421,6 +1631,8 @@ impl Render for Raster {
                 cx.notify();
             }))
             .on_action(cx.listener(|v, _: &TogglePause, _, cx| v.pause(cx)))
+            .on_action(cx.listener(|v, _: &Devices, _, cx| v.devices(false, cx)))
+            .on_action(cx.listener(|v, _: &AddDevice, _, cx| v.devices(true, cx)))
             .on_key_down(cx.listener(Self::key))
             .on_drag_move::<ChartDrag>(cx.listener(|v, e: &DragMoveEvent<ChartDrag>, w, cx| {
                 v.scrub(&e.drag(cx).clone(), w, cx);
@@ -1432,18 +1644,30 @@ impl Render for Raster {
             .child(self.toolbar(narrow, window, cx))
             .child(self.header(columns, width, compact, cx))
             .when_some(self.error, |d, error| {
+                let message = if self.sampling.is_none() {
+                    format!("{error} · Press Space to retry")
+                } else {
+                    format!("{error} · Retrying…")
+                };
                 d.child(
                     line()
                         .h(px(32.))
+                        .text_size(px(if narrow { 11. } else { 13. }))
                         .justify_center()
                         .text_color(rgb(0xffb48d))
-                        .child(readout(Some(format!("{error}, retrying"))))
-                        .child(format!("{error} · Retrying…")),
+                        .child(readout(Some(message.clone())))
+                        .child(message),
                 )
             })
             .when(self.rows.is_empty(), |d| {
                 let message = if self.history.current().is_none() {
-                    if self.error.is_some() {
+                    if self.device.is_some() && self.error.is_some() {
+                        "Choose a device above to edit or reconnect"
+                    } else if self.sampling.is_none() {
+                        "Paused"
+                    } else if self.device.is_some() {
+                        "Connecting over SSH…"
+                    } else if self.error.is_some() {
                         "Waiting for macOS…"
                     } else {
                         "Reading system usage…"
@@ -1501,6 +1725,8 @@ fn main() {
             KeyBinding::new("cmd-h", Hide, None),
             KeyBinding::new("cmd-f", Find, None),
             KeyBinding::new("cmd-p", TogglePause, None),
+            KeyBinding::new("cmd-d", Devices, None),
+            KeyBinding::new("cmd-shift-d", AddDevice, None),
         ]);
         cx.set_menus(vec![
             Menu {
@@ -1514,6 +1740,9 @@ fn main() {
             Menu {
                 name: "View".into(),
                 items: vec![
+                    MenuItem::action("Devices", Devices),
+                    MenuItem::action("Add Device…", AddDevice),
+                    MenuItem::separator(),
                     MenuItem::action("Find App or Process", Find),
                     MenuItem::action("Pause or Resume", TogglePause),
                 ],

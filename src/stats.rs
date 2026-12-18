@@ -1,4 +1,4 @@
-use std::{collections::HashMap, mem, process::Command, sync::Arc, time::Instant};
+use std::{collections::HashMap, mem, process::Command, sync::Arc};
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -71,13 +71,13 @@ impl Usage {
     fn add(&mut self, other: Self) {
         // Keep available readings when another helper is protected or still warming up.
         let combine = |a: Option<Pair>, b: Option<Pair>| match (a, b) {
-            (Some(a), Some(b)) => Some([a[0] + b[0], a[1] + b[1]]),
+            (Some(a), Some(b)) => Some([a[0].saturating_add(b[0]), a[1].saturating_add(b[1])]),
             _ => a.or(b),
         };
         if let Some(cpu) = other.cpu {
             *self.cpu.get_or_insert(0.) += cpu;
         }
-        self.memory += other.memory;
+        self.memory = self.memory.saturating_add(other.memory);
         self.disk = combine(self.disk, other.disk);
         self.network = combine(self.network, other.network);
         self.resident_only |= other.resident_only;
@@ -119,6 +119,7 @@ pub struct Report {
 }
 
 struct Counters {
+    remote_user: Option<bool>,
     path: Arc<str>,
     executable: String,
     coalition: Option<u64>,
@@ -131,7 +132,6 @@ struct Counters {
 }
 
 pub struct Sample {
-    at: Instant,
     timestamp: libc::time_t,
     machine: Machine,
     processes: HashMap<i32, Counters>,
@@ -214,6 +214,7 @@ fn native_counters(
         ticks += r.ri_child_user_time + r.ri_child_system_time;
     }
     Counters {
+        remote_user: None,
         path,
         executable,
         parent,
@@ -264,6 +265,7 @@ fn read_process(line: &str, scale: f64, previous: Option<&Sample>) -> Option<(i3
     Some((
         pid,
         Counters {
+            remote_user: None,
             path,
             executable: physical,
             parent,
@@ -419,7 +421,6 @@ impl Sample {
         if !unsafe { raster_machine(&mut machine) } || machine.cores < 1 {
             return Err("Cannot read hardware counters");
         }
-        let at = Instant::now();
         let timestamp = unsafe { libc::time(std::ptr::null_mut()) };
         let mut processes = processes(previous, machine.seconds_per_tick)?;
         let traffic = nettop();
@@ -429,7 +430,6 @@ impl Sample {
             }
         }
         Ok(Self {
-            at,
             timestamp,
             machine,
             processes,
@@ -437,18 +437,97 @@ impl Sample {
         })
     }
 
+    pub fn remote(data: &[u8]) -> Option<Self> {
+        // Process tuples keep the once-a-second SSH stream compact.
+        #[derive(serde::Deserialize)]
+        struct Row(i32, String, u64, f64, u64, Option<Pair>, bool);
+        #[derive(serde::Deserialize)]
+        struct Snapshot {
+            uptime: f64,
+            cores: i32,
+            ram: u64,
+            used: u64,
+            swap: Option<u64>,
+            free: Option<u64>,
+            cpu: Pair,
+            disk: Option<Pair>,
+            network: Option<Pair>,
+            processes: Vec<Row>,
+        }
+        let s: Snapshot = serde_json::from_slice(data).ok()?;
+        if s.cores < 1 || s.ram == 0 || s.used > s.ram || s.uptime < 0. {
+            return None;
+        }
+        let [read, write] = s.disk.unwrap_or([u64::MAX; 2]);
+        let [received, sent] = s.network.unwrap_or([u64::MAX; 2]);
+        let machine = Machine {
+            busy: s.cpu[0],
+            idle: s.cpu[1],
+            used: s.used,
+            ram: s.ram,
+            swap: s.swap.unwrap_or(u64::MAX),
+            available: s.free.unwrap_or(u64::MAX),
+            read,
+            write,
+            received,
+            sent,
+            ticks: (s.uptime * 1e6) as u64,
+            seconds_per_tick: 1e-6,
+            gpu: -1,
+            battery: -1,
+            cores: s.cores,
+            pressure: 0,
+            chip: [0; 96],
+        };
+        let mut processes = HashMap::with_capacity(s.processes.len());
+        for Row(pid, name, start, cpu_seconds, memory, disk, user) in s.processes {
+            if pid < 1
+                || cpu_seconds < 0.
+                || name.is_empty()
+                || name.len() > 1024
+                || name.contains('/')
+                || name.chars().any(char::is_control)
+            {
+                return None;
+            }
+            // Keep services separate from login processes sharing an executable name.
+            let path = format!("{}/{name}", if user { "user" } else { "system" });
+            let process = Counters {
+                path: path.into(),
+                remote_user: Some(user),
+                start,
+                cpu_seconds,
+                memory,
+                disk,
+                parent: 0,
+                executable: String::new(),
+                coalition: None,
+                network: None,
+            };
+            if processes.insert(pid, process).is_some() {
+                return None;
+            }
+        }
+        Some(Self {
+            timestamp: unsafe { libc::time(std::ptr::null_mut()) },
+            machine,
+            processes,
+            network_ok: false,
+        })
+    }
+
     pub fn report(&self, previous: Option<&Self>) -> Report {
         let m = self.machine;
-        let prev =
-            previous.filter(|s| self.at > s.at && self.at.duration_since(s.at).as_secs() < 5);
-        let dt = prev.map_or(1., |s| self.at.duration_since(s.at).as_secs_f64());
+        // Use the sampled machine's clock so transport delays can't distort rates.
+        let dt = previous.map_or(0., |s| m.uptime() - s.machine.uptime());
+        let prev = previous.filter(|_| dt > 0. && dt < 5.);
         let mut system = Usage {
             memory: m.used,
             ..Default::default()
         };
         if let Some(old) = prev.map(|s| s.machine) {
             let busy = m.busy.saturating_sub(old.busy);
-            let total = busy + m.idle.saturating_sub(old.idle);
+            let total = busy.saturating_add(m.idle.saturating_sub(old.idle));
             system.cpu = (total != 0).then(|| 100. * busy as f64 / total as f64);
             system.disk = rate([m.read, m.write], [old.read, old.write], dt);
             system.network = rate([m.received, m.sent], [old.received, old.sent], dt);
@@ -468,7 +547,7 @@ impl Sample {
         for (&pid, p) in &self.processes {
             let mut usage = Usage {
                 memory: p.memory,
-                resident_only: p.disk.is_none(),
+                resident_only: p.remote_user.is_none() && p.disk.is_none(),
                 ..Default::default()
             };
             if let Some(prev) = prev {
@@ -477,13 +556,15 @@ impl Sample {
                     .get(&pid)
                     .filter(|old| old.start == p.start && old.path == p.path);
                 // A helper born in this interval has a known zero baseline, even after PID reuse.
-                if old.is_some() || p.start > prev.machine.ticks {
+                if old.is_some() || (p.remote_user.is_none() && p.start > prev.machine.ticks) {
                     let cpu = p.cpu_seconds - old.map_or(0., |o| o.cpu_seconds);
                     usage.cpu = Some((cpu * 100. / dt / m.cores as f64).clamp(0., 100.));
                     let delta = |now: Option<Pair>, old: Option<Pair>| {
                         now.and_then(|a| rate(a, old.unwrap_or_default(), dt))
                     };
-                    usage.disk = delta(p.disk, old.and_then(|o| o.disk));
+                    if old.is_none_or(|o| o.disk.is_some()) {
+                        usage.disk = delta(p.disk, old.and_then(|o| o.disk));
+                    }
                     if prev.network_ok {
                         usage.network = delta(p.network, old.and_then(|o| o.network));
                     }
@@ -504,7 +585,7 @@ impl Sample {
                     } else {
                         key.into()
                     },
-                    app: is_app(key),
+                    app: p.remote_user.unwrap_or_else(|| is_app(key)),
                     usage,
                     // Most groups have one process. Avoid reserving four per snapshot.
                     members: Vec::with_capacity(1),
@@ -529,6 +610,49 @@ impl Sample {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Instant;
+
+    #[test]
+    fn remote_rates_follow_the_host_clock_and_process_lifetime() {
+        let mut frame = serde_json::json!({
+            "uptime": 13.25, "cores": 2, "ram": 8192, "used": 4150,
+            "swap": null, "free": null, "cpu": [110, 490],
+            "disk": null, "network": [1000, 2000],
+            "processes": [
+                [2,"node",31,1.0,300,[200,100],true],
+                [3,"node",33,0.5,100,null,true],
+                [4,"node",35,0.5,100,null,false]
+            ]
+        });
+        let parse = |value: &serde_json::Value| Sample::remote(value.to_string().as_bytes());
+        let first = parse(&frame).unwrap();
+        frame["uptime"] = 15.25.into();
+        frame["cpu"] = serde_json::json!([210, 790]);
+        frame["network"] = serde_json::json!([1400, 8000]);
+        frame["processes"][0][3] = 2.0.into();
+        frame["processes"][0][5] = serde_json::json!([400, 110]);
+        frame["processes"][1][2] = 500000.into();
+        frame["processes"][1][3] = 12.0.into();
+        let second = parse(&frame).unwrap();
+        let r = second.report(Some(&first));
+        assert_eq!(r.system.cpu, Some(25.));
+        assert_eq!(r.system.network, Some([200, 3000]));
+        assert_eq!(r.system.disk, None);
+        assert_eq!(r.groups.len(), 2);
+        let group = r.groups.iter().find(|g| g.app).unwrap();
+        assert_eq!(group.name(), "node");
+        assert_eq!(group.usage.cpu, Some(25.));
+        assert_eq!(group.usage.memory, 400);
+        assert_eq!(group.usage.disk, Some([100, 5]));
+        assert_eq!(group.usage.network, None);
+        assert!(first.report(Some(&second)).system.cpu.is_none());
+        frame["processes"][0][1] = "/Applications/Bad.app".into();
+        assert!(parse(&frame).is_none());
+        frame["processes"] = serde_json::json!([]);
+        assert!(parse(&frame).unwrap().report(None).groups.is_empty());
+        frame["cores"] = 0.into();
+        assert!(parse(&frame).is_none());
+    }
 
     #[test]
     fn dotted_network_names_and_counter_resets() {
@@ -544,6 +668,7 @@ mod tests {
     #[test]
     fn installed_app_groups_helpers_and_child_tools_once() {
         let process = |parent, path: &str| Counters {
+            remote_user: None,
             parent,
             path: path.into(),
             executable: path.to_owned(),
@@ -557,9 +682,9 @@ mod tests {
         let mut machine: Machine = unsafe { mem::zeroed() };
         machine.cores = 4;
         machine.ticks = 100;
+        machine.seconds_per_tick = 1.;
         let mut sample = Sample {
             machine,
-            at: Instant::now(),
             timestamp: 100,
             network_ok: true,
             processes: HashMap::from([
@@ -577,7 +702,6 @@ mod tests {
         };
         let mut previous = Sample {
             machine,
-            at: sample.at,
             timestamp: sample.timestamp,
             processes: HashMap::new(),
             network_ok: true,
@@ -587,7 +711,7 @@ mod tests {
             p.cpu_seconds += 0.5;
             p.disk = Some([110, 15]);
         }
-        sample.at += std::time::Duration::from_secs(2);
+        sample.machine.ticks += 2;
         let report = sample.report(Some(&previous));
         assert_eq!(report.groups.len(), 2);
         let app = report.groups.iter().find(|g| g.app).unwrap();
@@ -703,9 +827,10 @@ mod tests {
             .find(|p| p.pid == pid)
             .unwrap()
             .usage;
-        let measured =
-            usage.cpu.unwrap() * (second.at - first.at).as_secs_f64() * report.machine.cores as f64
-                / 100.;
+        let measured = usage.cpu.unwrap()
+            * (second.machine.uptime() - first.machine.uptime())
+            * report.machine.cores as f64
+            / 100.;
         let growth = usage.memory.saturating_sub(first.processes[&pid].memory);
         eprintln!(
             "CPU {:.3}s vs process clock {:.3}s, footprint grew by {:.1} MiB for 16 MiB allocated",

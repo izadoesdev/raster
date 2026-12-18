@@ -145,6 +145,134 @@ bool raster_icon(const char *key, uint8_t *pixels, int side) {
     }
 }
 
+extern bool raster_valid_target(const char *target);
+
+// The status item and device dialog also have windows. Keep drawing into the dashboard.
+static NSWindow *dashboard(void) {
+    static __weak NSWindow *window;
+    if (!window) window = NSApp.mainWindow ?: NSApp.windows.firstObject;
+    return window;
+}
+
+@interface RasterDeviceChoice : NSObject
+@property NSInteger tag;
+@end
+@implementation RasterDeviceChoice
+- (void)choose:(NSMenuItem *)item { self.tag = item.tag; }
++ (void)showDashboard:(id)sender {
+    [NSApp unhide:sender];
+    if (@available(macOS 14, *)) [NSApp activate];
+    else [NSApp activateIgnoringOtherApps:YES];
+    [dashboard() makeKeyAndOrderFront:sender];
+}
+@end
+
+void raster_status(const char *device, const char *summary) {
+    @autoreleasepool {
+        static NSStatusItem *status;
+        if (!status) {
+            dashboard();
+            status = [NSStatusBar.systemStatusBar statusItemWithLength:NSVariableStatusItemLength];
+            status.button.target = RasterDeviceChoice.class;
+            status.button.action = @selector(showDashboard:);
+            status.button.font = [NSFont monospacedDigitSystemFontOfSize:11.5 weight:NSFontWeightMedium];
+        }
+        NSString *host = [NSString stringWithUTF8String:device];
+        NSString *name = [[host componentsSeparatedByString:@"@"] lastObject];
+        if (name.length > 14) name = [[name substringToIndex:13] stringByAppendingString:@"…"];
+        NSString *brief = [NSString stringWithUTF8String:summary];
+        NSString *label = [NSString stringWithFormat:@"Raster · %@ · %@", host, brief];
+        if ([label isEqual:status.button.toolTip]) return;
+        // Reserve both percentages so other menu items stay still as digits change.
+        static NSString *lastName;
+        if (![name isEqual:lastName]) {
+            lastName = name;
+            NSString *widest = [name stringByAppendingString:@"   CPU 100%  RAM 100%"];
+            status.length = ceil([widest sizeWithAttributes:@{NSFontAttributeName:status.button.font}].width) + 12;
+        }
+        status.button.title = [NSString stringWithFormat:@"%@   %@", name, brief];
+        status.button.toolTip = label;
+        status.button.accessibilityLabel = label;
+    }
+}
+
+// Only addresses and operating systems go in preferences. OpenSSH owns authentication.
+int raster_device_menu(char *target, size_t capacity, bool add) {
+    @autoreleasepool {
+        NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
+        NSMutableDictionary *devices = [[defaults dictionaryForKey:@"SSHDevices"] mutableCopy] ?: [NSMutableDictionary dictionary];
+        NSString *current = [NSString stringWithUTF8String:target];
+        NSString *address = nil;
+        BOOL edit = NO;
+        if (!add) {
+            NSArray *hosts = [devices.allKeys sortedArrayUsingSelector:@selector(localizedStandardCompare:)];
+            RasterDeviceChoice *choice = [RasterDeviceChoice new];
+            choice.tag = -1;
+            NSMenu *menu = [[NSMenu alloc] initWithTitle:@"Devices"];
+            void (^item)(NSString *, NSInteger, BOOL) = ^(NSString *title, NSInteger tag, BOOL selected) {
+                NSMenuItem *row = [menu addItemWithTitle:title action:@selector(choose:) keyEquivalent:@""];
+                row.tag = tag;
+                row.target = choice;
+                row.state = selected ? NSControlStateValueOn : NSControlStateValueOff;
+            };
+            item(@"This Mac", 0, !current.length);
+            for (NSUInteger i = 0; i < hosts.count; i++) {
+                item(hosts[i], i+1, [current isEqual:hosts[i]]);
+            }
+            [menu addItem:NSMenuItem.separatorItem];
+            item(@"Add Device…", -2, NO);
+            if (current.length) {
+                item(@"Edit Device…", -3, NO);
+                item(@"Forget Device", -4, NO);
+            }
+            NSView *view = dashboard().contentView;
+            CGFloat x = (dashboard().styleMask & NSWindowStyleMaskFullScreen) ? 14 : 96;
+            if (NSWidth(view.bounds) >= 700) x += 60;
+            [menu popUpMenuPositioningItem:nil atLocation:NSMakePoint(x, view.isFlipped ? 38 : NSHeight(view.bounds)-38) inView:view];
+            if (choice.tag == -1) return -1;
+            if (choice.tag == 0) return 0;
+            if (choice.tag == -4) {
+                [devices removeObjectForKey:current];
+                [defaults setObject:devices forKey:@"SSHDevices"];
+                return 0;
+            }
+            if (choice.tag > 0) address = hosts[choice.tag - 1];
+            edit = choice.tag == -3;
+        }
+        if (!address) {
+            NSAlert *alert = [NSAlert new];
+            alert.messageText = edit ? @"Edit Device" : @"Add Device";
+            alert.informativeText = @"Use an SSH key and a host you’ve verified in Terminal. Linux needs Python 3. Windows needs OpenSSH Server and PowerShell.";
+            [alert addButtonWithTitle:@"Connect"];
+            [alert addButtonWithTitle:@"Cancel"];
+            NSTextField *field = [[NSTextField alloc] initWithFrame:NSMakeRect(0, 0, 308, 24)];
+            field.placeholderString = @"user@host:port or SSH alias";
+            field.accessibilityLabel = @"SSH destination";
+            field.stringValue = edit ? current : @"";
+            NSSegmentedControl *os = [NSSegmentedControl segmentedControlWithLabels:@[@"Linux", @"Windows"]
+                trackingMode:NSSegmentSwitchTrackingSelectOne target:nil action:nil];
+            os.frame = NSMakeRect(0, 34, 308, 26);
+            os.selectedSegment = edit && [devices[current] intValue] == 2 ? 1 : 0;
+            NSView *form = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, 308, 61)];
+            [form addSubview:os];
+            [form addSubview:field];
+            alert.accessoryView = form;
+            alert.window.initialFirstResponder = field;
+            for (;;) {
+                if ([alert runModal] != NSAlertFirstButtonReturn) return -1;
+                address = [field.stringValue stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+                if ([address lengthOfBytesUsingEncoding:NSUTF8StringEncoding] < capacity && raster_valid_target(address.UTF8String)) break;
+                alert.informativeText = @"Enter a host like ubuntu@devbox.local, a host with a port like user@192.168.1.5:2222, or an SSH alias.";
+            }
+            if (edit) [devices removeObjectForKey:current];
+            devices[address] = @(os.selectedSegment + 1);
+            [defaults setObject:devices forKey:@"SSHDevices"];
+        }
+        if (![address getCString:target maxLength:capacity encoding:NSUTF8StringEncoding]) return -1;
+        return [devices[address] intValue];
+    }
+}
+
 // One layer per chart lets the compositor scroll the trace without waking GPUI every frame.
 typedef struct {
     CALayer *clip, *dots;
@@ -161,7 +289,7 @@ bool raster_reduce_motion(void) {
 
 // Blend successive real readings without redrawing the process table for each frame.
 void raster_number(unsigned index, const char *text, bool live, double x, double y, double w, double h) {
-    NSView *view = (NSApp.mainWindow ?: NSApp.windows.firstObject).contentView;
+    NSView *view = dashboard().contentView;
     if (!view.layer || index >= 4) return;
     CATextLayer *label = plots[index].number;
     NSString *value = [NSString stringWithUTF8String:text];
@@ -254,7 +382,7 @@ static CGPathRef curve(const float *values, size_t n, CGFloat step, CGFloat h,
 
 void raster_plot(unsigned index, unsigned rgb, const float *samples, size_t n, double tick,
                  bool live, double x, double y, double w, double h) {
-    NSView *view = (NSApp.mainWindow ?: NSApp.windows.firstObject).contentView;
+    NSView *view = dashboard().contentView;
     if (!view.layer || index >= 4 || w < 2 || h < 2) return;
     Plot *p = &plots[index];
     CGRect frame = CGRectMake(x, NSHeight(view.bounds) - y - h, w, h);
@@ -336,7 +464,7 @@ void raster_plot(unsigned index, unsigned rgb, const float *samples, size_t n, d
 void raster_readout(const char *value, double x, double y, double width, double height) {
     static NSMutableArray<NSAccessibilityElement *> *items;
     static NSUInteger next;
-    NSView *view = (NSApp.mainWindow ?: NSApp.windows.firstObject).contentView;
+    NSView *view = dashboard().contentView;
     if (!view) return;
     if (!items) {
         // Two Metal drawables keep one frame in flight and one on screen.
@@ -348,7 +476,7 @@ void raster_readout(const char *value, double x, double y, double width, double 
         view.accessibilityElement = YES;
         view.accessibilityRole = NSAccessibilityGroupRole;
         view.accessibilityLabel = @"System usage";
-        view.accessibilityHelp = @"Command F searches. Tab changes the filter. Command 1 through 4 sorts by CPU, memory, disk or network. Left and right browse history. Up and down select rows, then right expands and left collapses. Space pauses or returns to live.";
+        view.accessibilityHelp = @"Command D switches devices. Command Shift D adds a device. Command F searches. Tab changes the filter. Command 1 through 4 sorts available columns. Left and right browse history. Up and down select rows, then right expands and left collapses. Space pauses or returns to live.";
     }
     if (!value) {
         if (items.count > next) [items removeObjectsInRange:NSMakeRange(next, items.count - next)];

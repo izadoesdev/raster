@@ -1,6 +1,6 @@
 [package]
 name = "raster"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 publish = false
 
@@ -8,6 +8,9 @@ publish = false
 gpui = { version = "=0.2.2", default-features = false, features = ["font-kit", "runtime_shaders"] }
 image = { version = "0.25", default-features = false }
 libc = "0.2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+smol = "2"
 
 [build-dependencies]
 cc = "1"

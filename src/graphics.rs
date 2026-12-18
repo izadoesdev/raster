@@ -3,6 +3,7 @@ use image::{Frame, RgbaImage};
 use std::{cell::RefCell, collections::HashMap, ffi::CString, sync::Arc, time::Instant};
 
 unsafe extern "C" {
+    fn raster_status(device: *const libc::c_char, summary: *const libc::c_char);
     pub fn raster_reduce_motion() -> bool;
     fn raster_number(
         index: u32,
@@ -27,6 +28,12 @@ unsafe extern "C" {
     );
     fn raster_icon(key: *const libc::c_char, pixels: *mut u8, side: i32) -> bool;
     fn raster_readout(value: *const libc::c_char, x: f64, y: f64, width: f64, height: f64);
+}
+
+pub fn menu_status(device: &str, summary: &str) {
+    let name = CString::new(device).unwrap_or_default();
+    let brief = CString::new(summary).unwrap_or_default();
+    unsafe { raster_status(name.as_ptr(), brief.as_ptr()) };
 }
 
 // Feed AppKit the same labels and on-screen bounds GPUI actually painted.
