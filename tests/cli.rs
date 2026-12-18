@@ -124,6 +124,10 @@ fn profiles_preserve_arguments_streams_and_exit_status() {
 fn invalid_requests_never_emit_partial_json_or_invoke_a_shell() {
     for args in [
         &["top", "--delta", "0"][..],
+        &["top", "--peak", "0"],
+        &["top", "--peak", "2", "--delta", "1"],
+        &["status", "--peak", "2"],
+        &["top", "--fields", "peak_at"],
         &["top", "--sort", "cpu", "--above", "NaN"],
         &["top", "--above", "1GiB"],
         &["status", "--count", "0"],
@@ -142,31 +146,70 @@ fn invalid_requests_never_emit_partial_json_or_invoke_a_shell() {
 }
 
 #[test]
-fn silent_watch_ends_when_the_pipe_closes() {
+fn silent_queries_end_when_the_pipe_closes() {
     use std::{process::Stdio, thread, time::Duration};
-    let mut watcher = raster(&[
-        "top",
-        "--name",
-        "no-such-app-for-raster",
-        "--above",
-        "100",
-        "--watch",
-        "--json",
-    ])
-    .stdout(Stdio::piped())
-    .spawn()
-    .unwrap();
-    drop(watcher.stdout.take());
-    for _ in 0..80 {
-        if let Some(status) = watcher.try_wait().unwrap() {
-            assert!(status.success());
-            return;
+    'queries: for mode in [&["--watch"][..], &["--peak", "600"]] {
+        let mut watcher = raster(&[
+            "top",
+            "--name",
+            "no-such-app-for-raster",
+            "--above",
+            "100",
+            "--json",
+        ])
+        .args(mode)
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+        drop(watcher.stdout.take());
+        for _ in 0..80 {
+            if let Some(status) = watcher.try_wait().unwrap() {
+                assert!(status.success());
+                continue 'queries;
+            }
+            thread::sleep(Duration::from_millis(25));
         }
-        thread::sleep(Duration::from_millis(25));
+        let _ = watcher.kill();
+        watcher.wait().unwrap();
+        panic!("{mode:?} did not exit when the reader closed");
     }
-    let _ = watcher.kill();
-    watcher.wait().unwrap();
-    panic!("silent watch did not exit when the reader closed");
+}
+
+#[test]
+fn peak_windows_use_complete_readings_and_reset_after_each_result() {
+    let frames = frames(
+        raster(&[
+            "top",
+            "--fields",
+            "pid,cpu_pct,peak_at",
+            "--peak",
+            "2",
+            "--count",
+            "2",
+            "--limit",
+            "3",
+        ])
+        .output()
+        .unwrap(),
+    );
+    assert_eq!(frames.len(), 2);
+    let mut end = 0;
+    for frame in frames {
+        assert_eq!(frame["peak_samples"], 2);
+        let rows = frame["rows"].as_array().unwrap();
+        assert_eq!(rows.len(), 3);
+        assert!(
+            rows.windows(2)
+                .all(|pair| pair[0]["cpu_pct"].as_f64() >= pair[1]["cpu_pct"].as_f64())
+        );
+        let timestamp = frame["timestamp"].as_i64().unwrap();
+        for row in rows {
+            assert!(row["pid"].is_number() && row["cpu_pct"].is_number());
+            assert!((end..=timestamp).contains(&row["peak_at"].as_i64().unwrap()));
+            assert!(row.get("name").is_none());
+        }
+        end = timestamp;
+    }
 }
 
 #[test]

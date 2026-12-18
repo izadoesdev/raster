@@ -113,7 +113,18 @@ struct Query<'a> {
     search: String,
     exact: bool,
     delta: usize,
+    peak: usize,
     above: Option<f64>,
+}
+
+struct Peak {
+    group: Group,
+    score: f64,
+    at: libc::time_t,
+}
+
+fn rank(a: &Group, x: f64, b: &Group, y: f64) -> std::cmp::Ordering {
+    y.total_cmp(&x).then_with(|| a.key.cmp(&b.key))
 }
 
 fn threshold(text: &str, sort: Column) -> Result<f64> {
@@ -153,7 +164,7 @@ fn positive(n: &str, flag: &str) -> Result<usize> {
         .map_err(|_| format!("{flag} needs a positive integer").into())
 }
 
-// A quiet alert or a long delta window may not write for hours after its reader exits.
+// A quiet alert or a long window may not write for hours after its reader exits.
 fn reader_closed() -> bool {
     let mut fd = libc::pollfd {
         fd: libc::STDOUT_FILENO,
@@ -187,6 +198,7 @@ impl<'a> Query<'a> {
             search: String::new(),
             exact: false,
             delta: 0,
+            peak: 0,
             above: None,
         };
         if args.contains(&"--count") && args.contains(&"--watch") {
@@ -239,9 +251,13 @@ impl<'a> Query<'a> {
                     q.search = value()?.to_owned();
                 }
                 "--delta" if top => q.delta = positive(value()?, flag)?,
+                "--peak" if top => q.peak = positive(value()?, flag)?,
                 "--above" if top => above = Some(value()?),
                 _ => return Err(format!("Unexpected option {flag:?}").into()),
             }
+        }
+        if q.peak > 0 && q.delta > 0 {
+            return Err("Use either --peak or --delta".into());
         }
         if top && !args.contains(&"--by") {
             if q.fields.contains(&"pid") {
@@ -264,6 +280,7 @@ impl<'a> Query<'a> {
                 "pid" => top && q.by == GroupBy::Process,
                 "path" => top && q.by == GroupBy::Project,
                 "delta" => q.delta > 0,
+                "peak_at" => q.peak > 0,
                 "memory_total_bytes" | "swap_bytes" | "disk_free_bytes" | "cores" | "gpu_pct"
                 | "battery_pct" | "memory_pressure" => !top,
                 _ => metric(field).is_some(),
@@ -327,9 +344,11 @@ impl<'a> Query<'a> {
         let mut deadline = Instant::now();
         let mut baseline: Option<Report> = None;
         let mut remaining = 0;
+        let mut peaks = Vec::new();
+        let mut readings = 0;
         let mut emitted = 0;
         loop {
-            if (self.count.is_none() || self.delta > 0) && reader_closed() {
+            if (self.count.is_none() || self.delta > 0 || self.peak > 0) && reader_closed() {
                 return Ok(());
             }
             let current = if let Some(device) = &self.device {
@@ -368,9 +387,18 @@ impl<'a> Query<'a> {
                 if remaining > 1 {
                     remaining -= 1;
                 } else {
-                    let report = current.report_by(previous.as_ref(), self.by);
-                    if self.delta == 0 || baseline.is_some() {
-                        self.write(&report, baseline.as_ref(), out)?;
+                    let mut report = current.report_by(previous.as_ref(), self.by);
+                    let ready = if self.peak > 0 {
+                        self.observe(&mut peaks, &mut report);
+                        readings += 1;
+                        readings == self.peak
+                    } else {
+                        self.delta == 0 || baseline.is_some()
+                    };
+                    if ready {
+                        self.write(&report, baseline.as_ref(), &peaks, out)?;
+                        peaks.clear();
+                        readings = 0;
                         emitted += 1;
                         if self.count == Some(emitted) {
                             return Ok(());
@@ -413,14 +441,58 @@ impl<'a> Query<'a> {
         }
     }
 
-    fn write(&self, r: &Report, before: Option<&Report>, out: &mut impl Write) -> Result<()> {
+    fn observe(&self, peaks: &mut Vec<Peak>, report: &mut Report) {
+        let known: HashMap<_, _> = peaks
+            .iter()
+            .enumerate()
+            .map(|(i, p)| (p.group.key.clone(), i))
+            .collect();
+        for group in report.groups.drain(..).filter(|g| self.matches(g)) {
+            let Some(score) = self.sort.value(group.usage) else {
+                continue;
+            };
+            if self.above.is_some_and(|min| score <= min) {
+                continue;
+            }
+            let peak = Peak {
+                group,
+                score,
+                at: report.timestamp,
+            };
+            if let Some(&i) = known.get(&peak.group.key) {
+                if score > peaks[i].score {
+                    peaks[i] = peak;
+                }
+            } else {
+                peaks.push(peak);
+            }
+        }
+        // A discarded group can only re-enter the top K with a higher reading.
+        if peaks.len() > self.limit {
+            peaks.select_nth_unstable_by(self.limit, |a, b| {
+                rank(&a.group, a.score, &b.group, b.score)
+            });
+            peaks.truncate(self.limit);
+        }
+    }
+
+    fn write(
+        &self,
+        r: &Report,
+        before: Option<&Report>,
+        peaks: &[Peak],
+        out: &mut impl Write,
+    ) -> Result<()> {
         let device = self.device.as_ref().map_or("local", |d| d.target.as_str());
         let old: HashMap<_, _> = before
             .into_iter()
             .flat_map(|r| &r.groups)
             .map(|g| (&g.key, g))
             .collect();
-        let mut rows = Vec::new();
+        let mut rows: Vec<_> = peaks
+            .iter()
+            .map(|p| (&p.group, Some(p.score), p.at))
+            .collect();
         for g in r.groups.iter().filter(|g| self.matches(g)) {
             let score = if before.is_some() {
                 let Some(up) = g.increase(old.get(&g.key).copied(), self.sort) else {
@@ -431,13 +503,11 @@ impl<'a> Query<'a> {
                 self.sort.value(g.usage)
             };
             if self.above.is_none_or(|t| score.is_some_and(|x| x > t)) {
-                rows.push((g, score));
+                rows.push((g, score, r.timestamp));
             }
         }
-        rows.sort_unstable_by(|(a, x), (b, y)| {
-            y.unwrap_or(-1.)
-                .total_cmp(&x.unwrap_or(-1.))
-                .then_with(|| a.key.cmp(&b.key))
+        rows.sort_unstable_by(|(a, x, _), (b, y, _)| {
+            rank(a, x.unwrap_or(-1.), b, y.unwrap_or(-1.))
         });
         rows.truncate(self.limit);
         if self.count.is_none() && self.above.is_some() && rows.is_empty() {
@@ -472,8 +542,11 @@ impl<'a> Query<'a> {
                 if let Some(prev) = before {
                     frame["delta_seconds"] = (m.uptime() - prev.machine.uptime()).into();
                 }
+                if self.peak > 0 {
+                    frame["peak_samples"] = self.peak.into();
+                }
                 let mut data = Vec::new();
-                for (g, score) in rows {
+                for (g, score, at) in rows {
                     let mut row = metrics(g.usage);
                     row["name"] = self.name(g).into();
                     row["processes"] = g.members.len().into();
@@ -485,6 +558,9 @@ impl<'a> Query<'a> {
                     }
                     if before.is_some() {
                         row["delta"] = score.into()
+                    }
+                    if self.peak > 0 {
+                        row["peak_at"] = at.into()
                     }
                     self.select(&mut row);
                     let partial: Vec<_> = METRICS
@@ -526,17 +602,25 @@ impl<'a> Query<'a> {
                 } else {
                     "PROCS"
                 };
-                let delta = if before.is_some() {
+                let prefix = if before.is_some() {
                     format!("{:>14} ", format!("+{}", self.sort.label()))
+                } else if self.peak > 0 {
+                    writeln!(
+                        out,
+                        "Peak {}  Readings {}  System totals at end",
+                        self.sort.label(),
+                        self.peak
+                    )?;
+                    format!("{:>8} ", "PEAK AT")
                 } else {
                     String::new()
                 };
                 writeln!(
                     out,
-                    "{delta}{id:>6} {:>7} {:>10} {:>12} {:>12}  NAME",
+                    "{prefix}{id:>6} {:>7} {:>10} {:>12} {:>12}  NAME",
                     "CPU", "MEMORY", "DISK", "NETWORK"
                 )?;
-                for (g, score) in rows {
+                for (g, score, at) in rows {
                     let id = if self.by == GroupBy::Process {
                         g.members[0].pid as usize
                     } else {
@@ -545,6 +629,9 @@ impl<'a> Query<'a> {
                     if before.is_some() {
                         let (v, unit) = self.sort.format_value(score.unwrap(), false);
                         write!(out, "{:>14} ", format!("+{v}{unit}"))?;
+                    } else if self.peak > 0 {
+                        let time = crate::local_time(at).unwrap_or_else(|| at.to_string());
+                        write!(out, "{time:>8} ")?;
                     }
                     let [cpu, mem, disk, net] = METRICS.map(|c| fmt(c, g.usage));
                     let name = self.name(g).replace(char::is_control, "?");
@@ -565,6 +652,59 @@ fn metrics(u: Usage) -> Value {
         "read_bps":u.disk.map(|p|p[0]), "write_bps":u.disk.map(|p|p[1]),
         "rx_bps":u.network.map(|p|p[0]), "tx_bps":u.network.map(|p|p[1]),
     })
+}
+
+#[test]
+fn peaks_keep_exited_processes_separate_from_reused_pids() {
+    let query = Query::parse(
+        true,
+        &[
+            "--fields",
+            "pid,name,memory_bytes,peak_at",
+            "--peak",
+            "3",
+            "--limit",
+            "2",
+        ],
+    )
+    .unwrap();
+    let mut peaks = Vec::new();
+    let mut out = Vec::new();
+    for (at, processes) in [
+        (
+            1,
+            json!([
+                [1, "worker", 1, 0, 900, null, true],
+                [2, "small", 1, 0, 10, null, true],
+                [3, "other", 1, 0, 20, null, true]
+            ]),
+        ),
+        (
+            2,
+            json!([
+                [1, "worker", 2, 0, 800, null, true],
+                [3, "other", 1, 0, 700, null, true]
+            ]),
+        ),
+        (3, json!([[1, "worker", 2, 0, 800, null, true]])),
+    ] {
+        let data = json!({"uptime":at,"cores":2,"ram":4096,"used":2048,"cpu":[at,at],"processes":processes});
+        let mut report = Sample::remote(data.to_string().as_bytes())
+            .unwrap()
+            .report_by(None, query.by);
+        report.timestamp = at;
+        query.observe(&mut peaks, &mut report);
+        assert_eq!(peaks.len(), 2);
+        if at == 3 {
+            query.write(&report, None, &peaks, &mut out).unwrap();
+        }
+    }
+    let frame: Value = serde_json::from_slice(&out).unwrap();
+    assert_eq!(frame["timestamp"], 3);
+    assert_eq!(frame["rows"][0]["memory_bytes"], 900);
+    assert_eq!(frame["rows"][0]["peak_at"], 1);
+    assert_eq!(frame["rows"][1]["memory_bytes"], 800);
+    assert_eq!(frame["rows"][1]["peak_at"], 2);
 }
 
 fn profile(args: &[OsString]) -> Result<i32> {

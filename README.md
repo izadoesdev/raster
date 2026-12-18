@@ -31,7 +31,15 @@ Give coding agents the [CLI guide](CLI.md) or have them run `raster --help`. Bot
 
 Use `--fields` for small JSON responses. The two memory examples above need only one reading and skip collecting per-process network traffic. CPU and I/O rates still use two readings. Use `--json` alone for the full report.
 
-### Record a trace or watch for growth
+### Catch a spike, record a trace or watch for growth
+
+To find which processes used the most memory over ten readings, including ones that exited, run
+
+```sh
+raster top --fields pid,name,memory_bytes,peak_at --peak 10 --limit 3
+```
+
+Each row shows the process at its own highest observed memory use. Peaks between readings can be missed. Use `--delta` to measure net growth instead.
 
 This records a minute of local readings and finds the busiest sample with [jq](https://jqlang.org/). The second example prints only apps that gained more than 128 MiB in a ten-interval window. Stop a watch with Control-C.
 

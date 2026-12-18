@@ -361,14 +361,17 @@ impl History {
     }
 
     fn time(&self) -> Option<String> {
-        let timestamp = self.frames.get(self.selected.as_ref()?.index)?.timestamp;
-        let mut time = std::mem::MaybeUninit::uninit();
-        let local = unsafe { libc::localtime_r(&timestamp, time.as_mut_ptr()).as_ref()? };
-        Some(format!(
-            "{:02}:{:02}:{:02}",
-            local.tm_hour, local.tm_min, local.tm_sec
-        ))
+        local_time(self.frames.get(self.selected.as_ref()?.index)?.timestamp)
     }
+}
+
+fn local_time(timestamp: libc::time_t) -> Option<String> {
+    let mut time = std::mem::MaybeUninit::uninit();
+    let local = unsafe { libc::localtime_r(&timestamp, time.as_mut_ptr()).as_ref()? };
+    Some(format!(
+        "{:02}:{:02}:{:02}",
+        local.tm_hour, local.tm_min, local.tm_sec
+    ))
 }
 
 impl Report {
