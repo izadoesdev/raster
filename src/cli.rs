@@ -1,3 +1,6 @@
+mod diff;
+pub(crate) mod history;
+
 use crate::{
     Column, METRICS, Pressure, Report, Sample, Usage,
     remote::{Device, Failure},
@@ -65,6 +68,8 @@ fn execute(args: &[OsString]) -> Result<i32> {
         writeln!(out, "raster {}", env!("CARGO_PKG_VERSION"))?;
     } else if cmd == "run" {
         return profile(rest);
+    } else if cmd == "diff" {
+        diff::run(rest, &mut out)?;
     } else if cmd == "devices" && (rest.is_empty() || rest == ["--json"]) {
         let devices = Device::saved();
         if devices.is_empty() && rest.is_empty() {
@@ -94,18 +99,27 @@ fn execute(args: &[OsString]) -> Result<i32> {
             .map(|s| s.to_str().ok_or("Invalid option encoding"))
             .collect::<std::result::Result<Vec<_>, _>>()?;
         let query = Query::parse(cmd == "top", &args)?;
-        smol::block_on(query.sample(&mut out))?;
+        if query.since > 0 {
+            history::request(&args, &mut out)?;
+        } else if query.all {
+            return query.overview(Device::saved(), &mut out);
+        } else {
+            smol::block_on(query.sample(&mut out))?;
+        }
     } else {
-        return Err("Expected status, top, devices or run".into());
+        return Err("Expected status, top, devices, diff or run".into());
     }
     Ok(0)
 }
 
+#[derive(Clone)]
 struct Query<'a> {
     fields: Vec<&'a str>,
     top: bool,
     json: bool,
     device: Option<Device>,
+    all: bool,
+    since: usize,
     count: Option<usize>,
     by: GroupBy,
     sort: Column,
@@ -123,8 +137,34 @@ struct Peak {
     at: libc::time_t,
 }
 
-fn rank(a: &Group, x: f64, b: &Group, y: f64) -> std::cmp::Ordering {
-    y.total_cmp(&x).then_with(|| a.key.cmp(&b.key))
+#[derive(Clone, Copy, PartialEq)]
+struct Totals {
+    usage: Usage,
+    processes: usize,
+    partial: [bool; 4],
+}
+
+impl From<&Group> for Totals {
+    fn from(g: &Group) -> Self {
+        Self {
+            usage: g.usage,
+            processes: g.members.len(),
+            partial: METRICS.map(|m| g.partial(m)),
+        }
+    }
+}
+
+struct Row<'a> {
+    key: &'a str,
+    name: &'a str,
+    pid: Option<i32>,
+    totals: Totals,
+    score: Option<f64>,
+    at: libc::time_t,
+}
+
+fn rank(a: &str, x: f64, b: &str, y: f64) -> std::cmp::Ordering {
+    y.total_cmp(&x).then_with(|| a.cmp(b))
 }
 
 fn threshold(text: &str, sort: Column) -> Result<f64> {
@@ -184,6 +224,19 @@ fn metric(field: &str) -> Option<Column> {
     }
 }
 
+fn system_field(key: &str) -> bool {
+    matches!(
+        key,
+        "memory_total_bytes"
+            | "swap_bytes"
+            | "disk_free_bytes"
+            | "cores"
+            | "gpu_pct"
+            | "battery_pct"
+            | "memory_pressure"
+    )
+}
+
 impl<'a> Query<'a> {
     fn parse(top: bool, args: &[&'a str]) -> Result<Self> {
         let mut q = Self {
@@ -191,6 +244,8 @@ impl<'a> Query<'a> {
             fields: Vec::new(),
             json: false,
             device: None,
+            all: false,
+            since: 0,
             count: Some(1),
             by: GroupBy::App,
             sort: Column::Cpu,
@@ -220,6 +275,8 @@ impl<'a> Query<'a> {
                     q.json = true;
                 }
                 "--device" => device = Some(value()?),
+                "--all" if !top => q.all = true,
+                "--since" if top => q.since = history::seconds(value()?)?,
                 "--watch" => q.count = None,
                 "--count" => q.count = Some(positive(value()?, flag)?),
                 "--by" if top => {
@@ -259,12 +316,21 @@ impl<'a> Query<'a> {
         if q.peak > 0 && q.delta > 0 {
             return Err("Use either --peak or --delta".into());
         }
+        let stream = q.count.is_none() || args.contains(&"--count");
+        if q.all && (device.is_some() || stream) {
+            return Err(
+                "--all returns one snapshot per device. Omit --device, --count and --watch".into(),
+            );
+        }
         if top && !args.contains(&"--by") {
             if q.fields.contains(&"pid") {
                 q.by = GroupBy::Process;
             } else if q.fields.contains(&"path") {
                 q.by = GroupBy::Project;
             }
+        }
+        if q.since > 0 && (q.by != GroupBy::App || stream || q.delta > 0 || q.peak > 0) {
+            return Err("--since returns one app peak report. Omit pid, path, --peak, --delta, --count and --watch".into());
         }
         if top && !args.contains(&"--sort") {
             let mut metrics = q.fields.iter().filter_map(|key| metric(key));
@@ -280,10 +346,8 @@ impl<'a> Query<'a> {
                 "pid" => top && q.by == GroupBy::Process,
                 "path" => top && q.by == GroupBy::Project,
                 "delta" => q.delta > 0,
-                "peak_at" => q.peak > 0,
-                "memory_total_bytes" | "swap_bytes" | "disk_free_bytes" | "cores" | "gpu_pct"
-                | "battery_pct" | "memory_pressure" => !top,
-                _ => metric(field).is_some(),
+                "peak_at" => q.peak > 0 || q.since > 0,
+                _ => metric(field).is_some() || !top && system_field(field),
             };
             if !valid {
                 return Err(format!("Invalid field {field:?} for this query").into());
@@ -335,7 +399,41 @@ impl<'a> Query<'a> {
         }
     }
 
-    async fn sample(&self, out: &mut impl Write) -> Result<()> {
+    fn overview(&self, devices: Vec<Device>, out: &mut dyn Write) -> Result<i32> {
+        let executor = smol::LocalExecutor::new();
+        let mut jobs = Vec::new();
+        for device in std::iter::once(None).chain(devices.into_iter().map(Some)) {
+            let query = Self {
+                device,
+                ..self.clone()
+            };
+            jobs.push(executor.spawn(async move {
+                let mut buf = Vec::new();
+                let result = query.sample(&mut buf).await;
+                (query.device, buf, result)
+            }));
+        }
+        smol::block_on(executor.run(async {
+            let mut code = 0;
+            for job in jobs {
+                let (device, buf, result) = job.await;
+                if let Err(error) = result {
+                    code = 1;
+                    let name = device.as_ref().map_or("local", |d| &d.target);
+                    if self.json {
+                        writeln!(out, "{}", json!({"device":name,"error":error.to_string()}))?;
+                    } else {
+                        eprintln!("raster: {name}: {error}");
+                    }
+                } else {
+                    out.write_all(&buf)?;
+                }
+            }
+            Ok(code)
+        }))
+    }
+
+    async fn sample(&self, out: &mut dyn Write) -> Result<()> {
         let network = self.needs(Column::Network);
         let rates = network || self.needs(Column::Disk) || self.needs(Column::Cpu);
         let samples_needed = if rates { 2 } else { 1 };
@@ -433,7 +531,14 @@ impl<'a> Query<'a> {
                 g.key.to_lowercase().contains(&self.search)
             };
         }
-        let name = self.name(g).to_lowercase();
+        self.matches_name(self.name(g))
+    }
+
+    fn matches_name(&self, name: &str) -> bool {
+        if self.search.is_empty() {
+            return true;
+        }
+        let name = name.to_lowercase();
         if self.exact {
             name == self.search
         } else {
@@ -470,7 +575,7 @@ impl<'a> Query<'a> {
         // A discarded group can only re-enter the top K with a higher reading.
         if peaks.len() > self.limit {
             peaks.select_nth_unstable_by(self.limit, |a, b| {
-                rank(&a.group, a.score, &b.group, b.score)
+                rank(&a.group.key, a.score, &b.group.key, b.score)
             });
             peaks.truncate(self.limit);
         }
@@ -481,9 +586,8 @@ impl<'a> Query<'a> {
         r: &Report,
         before: Option<&Report>,
         peaks: &[Peak],
-        out: &mut impl Write,
+        out: &mut dyn Write,
     ) -> Result<()> {
-        let device = self.device.as_ref().map_or("local", |d| d.target.as_str());
         let old: HashMap<_, _> = before
             .into_iter()
             .flat_map(|r| &r.groups)
@@ -507,13 +611,32 @@ impl<'a> Query<'a> {
             }
         }
         rows.sort_unstable_by(|(a, x, _), (b, y, _)| {
-            rank(a, x.unwrap_or(-1.), b, y.unwrap_or(-1.))
+            rank(&a.key, x.unwrap_or(-1.), &b.key, y.unwrap_or(-1.))
         });
         rows.truncate(self.limit);
         if self.count.is_none() && self.above.is_some() && rows.is_empty() {
             return Ok(());
         }
+        let mut rows = rows.into_iter().map(|(g, score, at)| Row {
+            key: &g.key,
+            name: self.name(g),
+            pid: (self.by == GroupBy::Process).then(|| g.members[0].pid),
+            totals: g.into(),
+            score,
+            at,
+        });
+        self.render(r, before, &mut rows, None, out)
+    }
 
+    fn render<'g>(
+        &self,
+        r: &Report,
+        before: Option<&Report>,
+        rows: &mut dyn Iterator<Item = Row<'g>>,
+        history: Option<(i64, bool)>,
+        out: &mut dyn Write,
+    ) -> Result<()> {
+        let device = self.device.as_ref().map_or("local", |d| d.target.as_str());
         let m = r.machine;
         if self.json {
             let mut frame = json!({"device":device,"timestamp":r.timestamp});
@@ -545,28 +668,34 @@ impl<'a> Query<'a> {
                 if self.peak > 0 {
                     frame["peak_samples"] = self.peak.into();
                 }
+                if let Some((start, complete)) = history {
+                    frame["since_seconds"] = self.since.into();
+                    frame["first_timestamp"] = start.into();
+                    frame["complete"] = complete.into();
+                }
                 let mut data = Vec::new();
-                for (g, score, at) in rows {
-                    let mut row = metrics(g.usage);
-                    row["name"] = self.name(g).into();
-                    row["processes"] = g.members.len().into();
-                    if self.by == GroupBy::Process {
-                        row["pid"] = g.members[0].pid.into()
+                for g in rows {
+                    let mut row = metrics(g.totals.usage);
+                    row["name"] = g.name.into();
+                    row["processes"] = g.totals.processes.into();
+                    if let Some(pid) = g.pid {
+                        row["pid"] = pid.into()
                     }
                     if self.by == GroupBy::Project {
-                        row["path"] = g.key.as_ref().into()
+                        row["path"] = g.key.into()
                     }
                     if before.is_some() {
-                        row["delta"] = score.into()
+                        row["delta"] = g.score.into()
                     }
                     if self.peak > 0 {
-                        row["peak_at"] = at.into()
+                        row["peak_at"] = g.at.into()
                     }
                     self.select(&mut row);
                     let partial: Vec<_> = METRICS
-                        .iter()
-                        .filter(|&&c| self.needs(c) && g.partial(c))
-                        .map(|c| c.label().to_lowercase())
+                        .into_iter()
+                        .zip(g.totals.partial)
+                        .filter(|&(c, missing)| missing && self.needs(c))
+                        .map(|(c, _)| c.label().to_lowercase())
                         .collect();
                     if !partial.is_empty() {
                         row["partial"] = partial.into()
@@ -597,6 +726,15 @@ impl<'a> Query<'a> {
                 fmt(Column::Network, r.system)
             )?;
             if self.top {
+                if let Some((start, complete)) = history {
+                    writeln!(
+                        out,
+                        "History from {}  {} coverage of {}s",
+                        crate::local_time(start).unwrap_or_else(|| start.to_string()),
+                        if complete { "Full" } else { "Partial" },
+                        self.since
+                    )?;
+                }
                 let id = if self.by == GroupBy::Process {
                     "PID"
                 } else {
@@ -620,21 +758,17 @@ impl<'a> Query<'a> {
                     "{prefix}{id:>6} {:>7} {:>10} {:>12} {:>12}  NAME",
                     "CPU", "MEMORY", "DISK", "NETWORK"
                 )?;
-                for (g, score, at) in rows {
-                    let id = if self.by == GroupBy::Process {
-                        g.members[0].pid as usize
-                    } else {
-                        g.members.len()
-                    };
+                for g in rows {
+                    let id = g.pid.map_or(g.totals.processes, |pid| pid as usize);
                     if before.is_some() {
-                        let (v, unit) = self.sort.format_value(score.unwrap(), false);
+                        let (v, unit) = self.sort.format_value(g.score.unwrap(), false);
                         write!(out, "{:>14} ", format!("+{v}{unit}"))?;
                     } else if self.peak > 0 {
-                        let time = crate::local_time(at).unwrap_or_else(|| at.to_string());
+                        let time = crate::local_time(g.at).unwrap_or_else(|| g.at.to_string());
                         write!(out, "{time:>8} ")?;
                     }
-                    let [cpu, mem, disk, net] = METRICS.map(|c| fmt(c, g.usage));
-                    let name = self.name(g).replace(char::is_control, "?");
+                    let [cpu, mem, disk, net] = METRICS.map(|c| fmt(c, g.totals.usage));
+                    let name = g.name.replace(char::is_control, "?");
                     writeln!(
                         out,
                         "{id:>6} {cpu:>7} {mem:>10} {disk:>12} {net:>12}  {name}"
@@ -708,13 +842,32 @@ fn peaks_keep_exited_processes_separate_from_reused_pids() {
 }
 
 fn profile(args: &[OsString]) -> Result<i32> {
-    let json = args.first().is_some_and(|s| s == "--json");
-    let args = &args[usize::from(json)..];
-    if args.len() < 2 || args[0] != "--" {
-        return Err("Usage: raster run [--json] -- PROGRAM [ARG ...]".into());
+    let mut json = false;
+    let mut budget = None;
+    let mut args = args.iter();
+    loop {
+        match args.next().and_then(|s| s.to_str()) {
+            Some("--") if args.len() > 0 => break,
+            Some("--json") => json = true,
+            Some("--max-memory") if budget.is_none() => {
+                let bytes = threshold(
+                    args.next().and_then(|s| s.to_str()).unwrap_or(""),
+                    Column::Memory,
+                )?;
+                if bytes < 1. || bytes >= u64::MAX as f64 {
+                    return Err("--max-memory needs a positive byte size".into());
+                }
+                budget = Some(bytes as u64);
+            }
+            _ => {
+                return Err(
+                    "Usage: raster run [--json] [--max-memory SIZE] -- PROGRAM [ARG ...]".into(),
+                );
+            }
+        }
     }
-    let mut cmd = Command::new(&args[1]);
-    cmd.args(&args[2..]);
+    let mut cmd = Command::new(args.next().unwrap());
+    cmd.args(args);
     if json {
         cmd.stdout(Stdio::from(io::stderr().as_fd().try_clone_to_owned()?));
     }
@@ -755,17 +908,47 @@ fn profile(args: &[OsString]) -> Result<i32> {
     } else {
         libc::WEXITSTATUS(status)
     };
+    let over = budget.is_some_and(|limit| rss as u64 > limit);
     if json {
-        writeln!(
-            io::stdout(),
-            "{}",
-            json!({"exit_code":code,"wall_seconds":wall,"user_seconds":user,"system_seconds":sys,"peak_rss_bytes":rss})
-        )?;
+        let mut result = json!({"exit_code":code,"wall_seconds":wall,"user_seconds":user,"system_seconds":sys,"peak_rss_bytes":rss});
+        if let Some(limit) = budget {
+            result["max_memory_bytes"] = limit.into();
+            result["over_budget"] = over.into();
+        }
+        writeln!(io::stdout(), "{result}")?;
     } else {
         eprintln!(
             "{wall:.3}s wall  {user:.3}s user  {sys:.3}s system  {:.1} MiB peak RSS  exit {code}",
             rss as f64 / 1048576.
         );
+        if let Some(limit) = budget.filter(|_| over) {
+            eprintln!("raster: peak RSS exceeded the {limit} byte budget");
+        }
     }
-    Ok(code)
+    Ok(if over && code == 0 { 1 } else { code })
+}
+
+#[test]
+fn overview_keeps_a_good_reading_when_another_device_fails() {
+    let q = Query::parse(false, &["--all", "--fields", "memory_bytes"]).unwrap();
+    let invalid = Device {
+        target: "-bad-address".into(),
+        windows: false,
+        on_switch: crate::remote::OnSwitch::Monitor,
+    };
+    let mut buf = Vec::new();
+    assert_eq!(q.overview(vec![invalid], &mut buf).unwrap(), 1);
+    let results: Vec<Value> = serde_json::Deserializer::from_slice(&buf)
+        .into_iter()
+        .collect::<serde_json::Result<_>>()
+        .unwrap();
+    assert_eq!(results.len(), 2);
+    assert!(results[0]["system"]["memory_bytes"].as_u64().unwrap() > 0);
+    assert!(results[1]["error"].is_string());
+    buf.clear();
+    assert_eq!(q.overview(vec![], &mut buf).unwrap(), 0);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&buf).unwrap()["device"],
+        "local"
+    );
 }

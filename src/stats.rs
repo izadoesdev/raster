@@ -58,7 +58,7 @@ impl Machine {
 
 type Pair = [u64; 2];
 
-#[derive(Default, Clone, Copy, Debug)]
+#[derive(Default, Clone, Copy, Debug, PartialEq)]
 pub struct Usage {
     pub cpu: Option<f64>,
     pub memory: u64,
@@ -148,8 +148,12 @@ fn project(pid: i32, cache: &mut HashMap<String, Option<Arc<str>>>) -> Option<Ar
 
 impl Group {
     pub fn name(&self) -> &str {
-        base(&self.key).trim_end_matches(".app")
+        app_name(&self.key)
     }
+}
+
+pub fn app_name(key: &str) -> &str {
+    base(key).trim_end_matches(".app")
 }
 
 pub struct Report {

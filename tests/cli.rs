@@ -121,10 +121,86 @@ fn profiles_preserve_arguments_streams_and_exit_status() {
 }
 
 #[test]
+fn memory_budgets_check_the_finished_command_and_keep_its_exit_code() {
+    for (limit, child, expected, over) in
+        [("1", 0, 1, true), ("1", 7, 7, true), ("2GB", 0, 0, false)]
+    {
+        let result = raster(&[
+            "run",
+            "--max-memory",
+            limit,
+            "--json",
+            "--",
+            "/bin/sh",
+            "-c",
+            &format!("echo finished; exit {child}"),
+        ])
+        .output()
+        .unwrap();
+        assert_eq!(result.status.code(), Some(expected));
+        assert_eq!(result.stderr, b"finished\n");
+        let json: Value = serde_json::from_slice(&result.stdout).unwrap();
+        assert_eq!(json["exit_code"], child);
+        assert_eq!(json["over_budget"], over);
+        assert_eq!(
+            json["peak_rss_bytes"].as_u64() > json["max_memory_bytes"].as_u64(),
+            over
+        );
+    }
+}
+
+#[test]
+fn diff_reads_one_snapshot_from_stdin_and_rejects_unrelated_inputs() {
+    use std::{io::Write, process::Stdio};
+    let dir = std::env::temp_dir().join(format!("raster-diff-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    let output = raster(&["status", "--fields", "memory_total_bytes"])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let path = dir.join("before.json");
+    fs::write(&path, &output.stdout).unwrap();
+    let diff = |input: &[u8]| {
+        let mut cmd = raster(&["diff", "--json", path.to_str().unwrap(), "-"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        cmd.stdin.take().unwrap().write_all(input).unwrap();
+        cmd.wait_with_output().unwrap()
+    };
+    let frame = frames(diff(&output.stdout));
+    assert_eq!(frame[0]["system"]["memory_total_bytes"], 0);
+    let mut other: Value = serde_json::from_slice(&output.stdout).unwrap();
+    other["device"] = "other".into();
+    for invalid in [
+        other.to_string().as_bytes(),
+        &output.stdout.repeat(2),
+        b"{}",
+    ] {
+        let result = diff(invalid);
+        assert!(!result.status.success() && result.stdout.is_empty());
+    }
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn invalid_requests_never_emit_partial_json_or_invoke_a_shell() {
     for args in [
         &["top", "--delta", "0"][..],
         &["top", "--peak", "0"],
+        &["top", "--since", "0s"],
+        &["top", "--since", "301s"],
+        &["top", "--since", "2m", "--peak", "3"],
+        &["top", "--since", "3s", "--fields", "pid"],
+        &["top", "--since", "3s", "--watch"],
+        &["top", "--all"],
+        &["status", "--all", "--device", "linux:fake"],
+        &["status", "--all", "--watch"],
+        &["diff", "-", "-"],
+        &["run", "--max-memory", "0", "--", "/bin/echo"],
+        &["run", "--max-memory", "NaN", "--", "/bin/echo"],
         &["top", "--peak", "2", "--delta", "1"],
         &["status", "--peak", "2"],
         &["top", "--fields", "peak_at"],

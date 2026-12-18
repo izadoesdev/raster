@@ -27,9 +27,36 @@ raster top --device linux:devbox --sort cpu --delta 5
 raster run --json -- cargo test
 ```
 
-Give coding agents the [CLI guide](CLI.md) or have them run `raster --help`. Both use the same text. Commands sample on demand and exit unless you pass `--watch`. No service runs in the background.
+Give coding agents the [Raster skill](skills/raster/SKILL.md) or the [CLI guide](CLI.md). The guide is also available with `raster --help`. Commands exit unless you pass `--watch`. The CLI and the app share one executable.
 
 Use `--fields` for small JSON responses. The two memory examples above need only one reading and skip collecting per-process network traffic. CPU and I/O rates still use two readings. Use `--json` alone for the full report.
+
+`raster status --all --fields cpu_pct,memory_bytes` contacts this Mac and every saved SSH target in parallel. It prints one JSON object per device and exits with status 1 if any device failed. Check each line for `error`. Use `raster devices` to list saved targets offline.
+
+### Look back at an app spike
+
+Open the CLI-enabled desktop build with `open target/Raster.app`. To find the three apps with the highest observed CPU usage in the past five minutes, run
+
+```sh
+raster top --since 5m --fields name,cpu_pct,peak_at --limit 3
+```
+
+The desktop keeps up to five minutes of app totals in memory. Only this Mac's current user can query them through the local socket. Add `--device NAME` to read a device you monitored earlier without reconnecting. Quitting clears the readings.
+
+Check `complete` before drawing conclusions. Starting late, hiding the app, switching devices or pausing can leave gaps. The response includes the first and last timestamps and the number of readings. A window with no readings returns an error. Use live sampling for individual processes and projects.
+
+### Compare snapshots and check a memory budget
+
+```sh
+raster top --name . --fields path,memory_bytes,processes > before.json
+# After running your workload, pipe a second snapshot into the comparison.
+raster top --name . --fields path,memory_bytes,processes | raster diff --json before.json -
+raster run --max-memory 2GB --json -- bun test
+```
+
+`diff` also accepts two files from `raster status --json` or two command profiles from `raster run --json`. Changes are the second value minus the first. Compare like workloads. Unmatched rows are counted separately, as a filter or limit may have excluded them.
+
+The memory budget checks the launched program's peak resident memory after it exits. It won't stop a running command or measure the combined memory of its whole process tree. If a successful command exceeds the budget, Raster exits with status 1. Otherwise it preserves the command's status. JSON reports the child's `exit_code` and whether it went `over_budget`.
 
 ### Catch a spike, record a trace or watch for growth
 
@@ -49,13 +76,13 @@ jq -s 'max_by(.system.cpu_pct)' history.jsonl
 raster top --sort memory --delta 10 --above 128MiB --watch
 ```
 
-Raster stores no CLI history by default. Redirected traces can include private names and project paths. The project view reads local working directories on request and checks for a `.git` file or directory. It omits processes outside a checkout or with inaccessible directories.
+Only redirected traces write readings to disk. They can include private names and project paths. The project view reads local working directories on request and checks for a `.git` file or directory. It omits processes outside a checkout or with inaccessible directories.
 
 ## Inspect a spike
 
 Click a graph to see which apps increased their usage most over the preceding 10 seconds, or less when fewer samples are available. Drag through history or use the arrow keys. Click **Live** to return. Click a card heading to sort the process list.
 
-Raster keeps the last 60 readings for each device in memory. When you switch devices, the chart shows a gap for the time away. Hiding or minimizing the window pauses per-app recording and refreshes the selected device’s CPU and memory in the menu bar every three seconds.
+The chart keeps the last 60 detailed readings for each device. When you switch devices, the chart shows a gap for the time away. Hiding or minimizing the window pauses per-app recording and refreshes the selected device’s CPU and memory in the menu bar every three seconds.
 
 ## Connect a device
 

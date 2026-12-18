@@ -390,6 +390,7 @@ struct Raster {
     motion: bool,
     error: Option<&'static str>,
     history: History,
+    archive: Option<cli::history::Archive>,
     sampling: Option<Task<()>>,
     menu_only: bool,
     refreshing: bool,
@@ -439,6 +440,9 @@ impl Raster {
             motion: true,
             error: None,
             history: History::default(),
+            archive: cli::history::Archive::start()
+                .map_err(|error| eprintln!("Raster history: {error}"))
+                .ok(),
             sampling: Some(Self::sample(None, cx)),
             menu_only: false,
             refreshing: false,
@@ -477,6 +481,9 @@ impl Raster {
                         v.rebuild(false);
                         cx.notify();
                         return;
+                    }
+                    if forget && let Some(archive) = &v.archive {
+                        archive.forget(current.as_ref());
                     }
                     v.history
                         .switch(current.as_ref(), v.device.as_ref(), forget);
@@ -589,6 +596,11 @@ impl Raster {
                                     return;
                                 }
                                 v.refreshing = false;
+                                if report.system.cpu.is_some()
+                                    && let Some(archive) = &v.archive
+                                {
+                                    archive.record(v.device.as_ref(), &report);
+                                }
                                 v.history.record(report);
                                 let recovered = v.error.take().is_some();
                                 v.menu_status(None);
