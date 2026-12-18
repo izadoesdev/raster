@@ -9,6 +9,7 @@ bundle:
 	mkdir -p "$(APP)/Contents/MacOS" "$(APP)/Contents/Resources"
 	cp Info.plist "$(APP)/Contents/"
 	cp Raster.icns "$(APP)/Contents/Resources/"
+	install -m 0644 target/swift/checkouts/SwiftTerm/LICENSE "$(APP)/Contents/Resources/SwiftTerm-LICENSE.txt"
 	cp target/release/raster "$(APP)/Contents/MacOS/Raster"
 	codesign --force --sign - "$(APP)"
 	codesign --verify --strict "$(APP)"

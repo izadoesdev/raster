@@ -156,9 +156,15 @@ static NSWindow *dashboard(void) {
 
 @interface RasterDeviceChoice : NSObject
 @property NSInteger tag;
+@property (strong) NSPopUpButton *onSwitch;
 @end
 @implementation RasterDeviceChoice
 - (void)choose:(NSMenuItem *)item { self.tag = item.tag; }
+- (void)platformChanged:(NSSegmentedControl *)os {
+    BOOL windows = os.selectedSegment == 1;
+    if (windows && self.onSwitch.indexOfSelectedItem == 2) [self.onSwitch selectItemAtIndex:0];
+    [self.onSwitch itemAtIndex:2].hidden = windows;
+}
 + (void)showDashboard:(id)sender {
     [NSApp unhide:sender];
     if (@available(macOS 14, *)) [NSApp activate];
@@ -196,17 +202,30 @@ void raster_status(const char *device, const char *summary) {
     }
 }
 
-// Only addresses and operating systems go in preferences. OpenSSH owns authentication.
-int raster_device_menu(char *target, size_t capacity, bool add) {
+static __weak NSView *terminalPanel;
+extern NSView *raster_terminal_show(NSView *, double, double, double, double);
+
+void raster_terminal_frame(double x, double y, double w, double h) {
+    terminalPanel = raster_terminal_show(dashboard().contentView, x, y, w, h);
+}
+
+// Raster 0.2.0 stored only the OS number. Existing devices stay monitor-only.
+static NSDictionary *deviceSettings(id value) {
+    if ([value isKindOfClass:NSNumber.class]) return @{@"os":value};
+    return value;
+}
+
+int raster_device_menu(char *target, size_t capacity, bool add, int *terminal) {
     @autoreleasepool {
         NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
         NSMutableDictionary *devices = [[defaults dictionaryForKey:@"SSHDevices"] mutableCopy] ?: [NSMutableDictionary dictionary];
         NSString *current = [NSString stringWithUTF8String:target];
+        NSDictionary *settings = deviceSettings(devices[current]);
         NSString *address = nil;
         BOOL edit = NO;
+        NS_VALID_UNTIL_END_OF_SCOPE RasterDeviceChoice *choice = [RasterDeviceChoice new];
         if (!add) {
             NSArray *hosts = [devices.allKeys sortedArrayUsingSelector:@selector(localizedStandardCompare:)];
-            RasterDeviceChoice *choice = [RasterDeviceChoice new];
             choice.tag = -1;
             NSMenu *menu = [[NSMenu alloc] initWithTitle:@"Devices"];
             void (^item)(NSString *, NSInteger, BOOL) = ^(NSString *title, NSInteger tag, BOOL selected) {
@@ -245,17 +264,29 @@ int raster_device_menu(char *target, size_t capacity, bool add) {
             alert.informativeText = @"Use an SSH key and a host you’ve verified in Terminal. Linux needs Python 3. Windows needs OpenSSH Server and PowerShell.";
             [alert addButtonWithTitle:@"Connect"];
             [alert addButtonWithTitle:@"Cancel"];
-            NSTextField *field = [[NSTextField alloc] initWithFrame:NSMakeRect(0, 0, 308, 24)];
+            NSTextField *field = [[NSTextField alloc] initWithFrame:NSMakeRect(0, 39, 308, 24)];
             field.placeholderString = @"user@host:port or SSH alias";
             field.accessibilityLabel = @"SSH destination";
             field.stringValue = edit ? current : @"";
             NSSegmentedControl *os = [NSSegmentedControl segmentedControlWithLabels:@[@"Linux", @"Windows"]
-                trackingMode:NSSegmentSwitchTrackingSelectOne target:nil action:nil];
-            os.frame = NSMakeRect(0, 34, 308, 26);
-            os.selectedSegment = edit && [devices[current] intValue] == 2 ? 1 : 0;
-            NSView *form = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, 308, 61)];
+                trackingMode:NSSegmentSwitchTrackingSelectOne target:choice action:@selector(platformChanged:)];
+            os.frame = NSMakeRect(0, 73, 308, 26);
+            os.selectedSegment = edit && [settings[@"os"] intValue] == 2 ? 1 : 0;
+            NSTextField *label = [NSTextField labelWithString:@"On switch"];
+            label.frame = NSMakeRect(0, 5, 74, 18);
+            NSPopUpButton *action = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(78, 0, 230, 26) pullsDown:NO];
+            [action addItemsWithTitles:@[@"Monitor only", @"Open SSH shell", @"Resume tmux session"]];
+            action.accessibilityLabel = label.stringValue;
+            [action itemAtIndex:1].toolTip = @"Open a shell in Raster. Disconnecting ends the shell.";
+            [action itemAtIndex:2].toolTip = @"Create or rejoin the raster session on the Linux device. Requires tmux.";
+            if (edit) [action selectItemAtIndex:[settings[@"terminal"] integerValue]];
+            choice.onSwitch = action;
+            [choice platformChanged:os];
+            NSView *form = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, 308, 100)];
             [form addSubview:os];
             [form addSubview:field];
+            [form addSubview:label];
+            [form addSubview:action];
             alert.accessoryView = form;
             alert.window.initialFirstResponder = field;
             for (;;) {
@@ -265,11 +296,13 @@ int raster_device_menu(char *target, size_t capacity, bool add) {
                 alert.informativeText = @"Enter a host like ubuntu@devbox.local, a host with a port like user@192.168.1.5:2222, or an SSH alias.";
             }
             if (edit) [devices removeObjectForKey:current];
-            devices[address] = @(os.selectedSegment + 1);
+            devices[address] = @{@"os": @(os.selectedSegment + 1), @"terminal": @(action.indexOfSelectedItem)};
             [defaults setObject:devices forKey:@"SSHDevices"];
         }
         if (![address getCString:target maxLength:capacity encoding:NSUTF8StringEncoding]) return -1;
-        return [devices[address] intValue];
+        settings = deviceSettings(devices[address]);
+        *terminal = [settings[@"terminal"] intValue];
+        return [settings[@"os"] intValue];
     }
 }
 
@@ -462,7 +495,7 @@ void raster_plot(unsigned index, unsigned rgb, const float *samples, size_t n, d
 
 // GPUI draws into a single Metal view. Keep stable VoiceOver elements for the visible readings.
 void raster_readout(const char *value, double x, double y, double width, double height) {
-    static NSMutableArray<NSAccessibilityElement *> *items;
+    static NSMutableArray *items;
     static NSUInteger next;
     NSView *view = dashboard().contentView;
     if (!view) return;
@@ -476,11 +509,17 @@ void raster_readout(const char *value, double x, double y, double width, double 
         view.accessibilityElement = YES;
         view.accessibilityRole = NSAccessibilityGroupRole;
         view.accessibilityLabel = @"System usage";
-        view.accessibilityHelp = @"Command D switches devices. Command Shift D adds a device. Command F searches. Tab changes the filter. Command 1 through 4 sorts available columns. Left and right browse history. Up and down select rows, then right expands and left collapses. Space pauses or returns to live.";
+        view.accessibilityHelp = @"Command D switches devices. Command Shift D adds a device. Command J toggles the remote terminal. Command F searches. Tab changes the filter. Command 1 through 4 sorts available columns. Left and right browse history. Up and down select rows, then right expands and left collapses. Space pauses or returns to live.";
     }
     if (!value) {
         if (items.count > next) [items removeObjectsInRange:NSMakeRange(next, items.count - next)];
-        if (view.accessibilityChildren.count != next) view.accessibilityChildren = items.copy;
+        NSView *panel = terminalPanel;
+        BOOL visible = panel.superview == view;
+        if (view.accessibilityChildren.count != next + visible ||
+            (visible && view.accessibilityChildren.lastObject != panel) ||
+            (!visible && view.accessibilityChildren.lastObject == panel)) {
+            view.accessibilityChildren = visible ? [items arrayByAddingObject:panel] : items.copy;
+        }
         next = 0;
         return;
     }

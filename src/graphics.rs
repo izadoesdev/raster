@@ -3,6 +3,7 @@ use image::{Frame, RgbaImage};
 use std::{cell::RefCell, collections::HashMap, ffi::CString, sync::Arc, time::Instant};
 
 unsafe extern "C" {
+    fn raster_terminal_frame(x: f64, y: f64, width: f64, height: f64);
     fn raster_status(device: *const libc::c_char, summary: *const libc::c_char);
     pub fn raster_reduce_motion() -> bool;
     fn raster_number(
@@ -28,6 +29,23 @@ unsafe extern "C" {
     );
     fn raster_icon(key: *const libc::c_char, pixels: *mut u8, side: i32) -> bool;
     fn raster_readout(value: *const libc::c_char, x: f64, y: f64, width: f64, height: f64);
+}
+
+pub fn terminal() -> impl IntoElement {
+    div().flex_1().min_h_0().p(px(12.)).child(
+        canvas(
+            |_, _, _| (),
+            |bounds, _, _, _| unsafe {
+                raster_terminal_frame(
+                    bounds.left().into(),
+                    bounds.top().into(),
+                    bounds.size.width.into(),
+                    bounds.size.height.into(),
+                );
+            },
+        )
+        .size_full(),
+    )
 }
 
 pub fn menu_status(device: &str, summary: &str) {

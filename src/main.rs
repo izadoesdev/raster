@@ -172,6 +172,7 @@ impl stats::Group {
 #[derive(Clone, Copy)]
 enum Detail {
     Pause,
+    Terminal,
     Chart(Column),
     Cell(usize, Column),
 }
@@ -285,6 +286,7 @@ impl History {
 }
 
 struct Raster {
+    terminal: bool,
     device: Option<remote::Device>,
     focus: FocusHandle,
     icons: Icons,
@@ -322,6 +324,7 @@ impl Raster {
         });
         Self {
             device: None,
+            terminal: false,
             focus,
             icons: Icons::default(),
             plots: METRICS.map(|metric| ChartDrag {
@@ -355,7 +358,19 @@ impl Raster {
             };
             let _ = view.update(cx, |v, cx| {
                 if device != v.device {
+                    let same_host = matches!((&v.device, &device), (Some(a), Some(b))
+                        if a.target == b.target && a.windows == b.windows);
+                    remote::hide_terminal(true);
+                    v.terminal = device.as_ref().is_some_and(|d| {
+                        d.on_switch != remote::OnSwitch::Monitor && d.open_terminal()
+                    });
                     v.device = device;
+                    if same_host {
+                        v.searching = false;
+                        v.rebuild(false);
+                        cx.notify();
+                        return;
+                    }
                     v.history = History::default();
                     v.rows.clear();
                     v.expanded.clear();
@@ -377,6 +392,19 @@ impl Raster {
             });
         })
         .detach();
+    }
+
+    fn toggle_terminal(&mut self, cx: &mut Context<Self>) {
+        let Some(device) = &self.device else { return };
+        if self.terminal {
+            remote::hide_terminal(false);
+            self.terminal = false;
+            self.rebuild(false);
+        } else {
+            self.searching = false;
+            self.terminal = device.open_terminal();
+        }
+        cx.notify();
     }
 
     fn sample(device: Option<remote::Device>, cx: &mut Context<Self>) -> Task<()> {
@@ -512,18 +540,31 @@ impl Raster {
 
     fn detail(&self, detail: Detail) -> String {
         match (detail, self.history.current()) {
-            (Detail::Pause, _) if self.history.selected.is_some() => {
-                "Return to live  ·  Space".into()
+            (Detail::Terminal, _) => {
+                let action = if self.terminal {
+                    "Show processes"
+                } else if self.device.as_ref().is_some_and(remote::Device::tmux) {
+                    "Open tmux session"
+                } else {
+                    "Open SSH shell"
+                };
+                format!("{action}  ·  ⌘J")
             }
-            (Detail::Pause, _) if self.error.is_some() && self.sampling.is_none() => {
-                "Reconnect  ·  Space".into()
+            (Detail::Pause, _) => {
+                let action = if self.history.selected.is_some() {
+                    "Return to live"
+                } else if self.sampling.is_some() {
+                    "Pause"
+                } else if self.error.is_some() {
+                    "Reconnect"
+                } else {
+                    "Resume"
+                };
+                format!(
+                    "{action}  ·  {}",
+                    if self.terminal { "⌘P" } else { "Space" }
+                )
             }
-            (Detail::Pause, _) => if self.sampling.is_none() {
-                "Resume  ·  Space"
-            } else {
-                "Pause  ·  Space"
-            }
-            .into(),
             (_, None) if self.device.is_some() => "Connecting over SSH…".into(),
             (_, None) => "Reading system usage…".into(),
             (Detail::Chart(m), Some(r)) => {
@@ -572,6 +613,10 @@ impl Raster {
     }
 
     fn rebuild(&mut self, reset_scroll: bool) {
+        if self.terminal {
+            self.rows.clear();
+            return;
+        }
         let index = self.history.index();
         let Some(report) = self.history.frames.get_mut(index) else {
             return;
@@ -731,6 +776,9 @@ impl Raster {
     }
 
     fn key(&mut self, e: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+        if self.terminal {
+            return;
+        }
         let k = &e.keystroke;
         let replace = self.searching && self.select_all;
         if k.modifiers.platform {
@@ -836,7 +884,7 @@ impl Raster {
         line()
             .h(px(45.))
             .child(readout(Some(if inspecting {
-                format!("Raster, history at {status}. Space returns to live.")
+                format!("Raster, history at {status}. Command P returns to live.")
             } else {
                 format!("Raster, {device}, {status}. Command D switches devices.")
             })))
@@ -915,6 +963,31 @@ impl Raster {
                 line()
                     .gap(px(9.))
                     .flex_none()
+                    .when_some(self.device.as_ref(), |d, device| {
+                        let (icon, label) = if self.terminal {
+                            ("list.bullet", "Processes")
+                        } else {
+                            ("terminal", if device.tmux() { "tmux" } else { "Terminal" })
+                        };
+                        d.child(
+                            line()
+                                .id("terminal")
+                                .tooltip(tip(cx, Detail::Terminal))
+                                .h(px(25.))
+                                .gap(px(6.))
+                                .px(px(7.))
+                                .rounded(px(5.))
+                                .bg(rgb(0x252629))
+                                .border_1()
+                                .border_color(rgb(0x36373a))
+                                .cursor_pointer()
+                                .hover(|s| s.bg(rgb(0x34363a)))
+                                .on_click(cx.listener(|v, _, _, cx| v.toggle_terminal(cx)))
+                                .child(readout(Some(format!("{label}, Command J"))))
+                                .child(self.icons.get(icon, 14., SECONDARY))
+                                .when(!compact, |d| d.child(div().text_size(px(12.)).child(label))),
+                        )
+                    })
                     .child(if inspecting {
                         self.icons.get("clock.arrow.circlepath", 14., color)
                     } else {
@@ -1520,7 +1593,13 @@ impl Raster {
             .when_some(self.history.current(), |d, r| {
                 let m = r.machine;
                 let count = r.groups.iter().filter(|g| g.app).count();
-                let status = if !r.network_ok && self.device.is_none() {
+                let status = if self.terminal {
+                    if self.device.as_ref().is_some_and(remote::Device::tmux) {
+                        "tmux  ·  raster".into()
+                    } else {
+                        "SSH shell".into()
+                    }
+                } else if !r.network_ok && self.device.is_none() {
                     "App network unavailable".into()
                 } else if !self.query.is_empty() || self.filter != Filter::All {
                     let n = self.rows.iter().filter(|(_, j)| j.is_none()).count();
@@ -1582,6 +1661,7 @@ actions!(
         Minimize,
         Find,
         TogglePause,
+        ToggleTerminal,
         Devices,
         AddDevice
     ]
@@ -1626,11 +1706,15 @@ impl Render for Raster {
             .on_action(|_: &Close, _, cx| cx.hide())
             .on_action(|_: &Minimize, w, _| w.minimize_window())
             .on_action(cx.listener(|v, _: &Find, _, cx| {
+                if v.terminal {
+                    v.toggle_terminal(cx);
+                }
                 v.searching = true;
                 v.select_all = !v.query.is_empty();
                 cx.notify();
             }))
             .on_action(cx.listener(|v, _: &TogglePause, _, cx| v.pause(cx)))
+            .on_action(cx.listener(|v, _: &ToggleTerminal, _, cx| v.toggle_terminal(cx)))
             .on_action(cx.listener(|v, _: &Devices, _, cx| v.devices(false, cx)))
             .on_action(cx.listener(|v, _: &AddDevice, _, cx| v.devices(true, cx)))
             .on_key_down(cx.listener(Self::key))
@@ -1641,11 +1725,16 @@ impl Render for Raster {
             .on_drop(cx.listener(Self::scrub))
             .child(self.title(compact, window, cx))
             .child(self.cards(compact, cx))
-            .child(self.toolbar(narrow, window, cx))
-            .child(self.header(columns, width, compact, cx))
+            .when(!self.terminal, |d| {
+                d.child(self.toolbar(narrow, window, cx))
+                    .child(self.header(columns, width, compact, cx))
+            })
             .when_some(self.error, |d, error| {
                 let message = if self.sampling.is_none() {
-                    format!("{error} · Press Space to retry")
+                    format!(
+                        "{error} · Press {} to retry",
+                        if self.terminal { "⌘P" } else { "Space" }
+                    )
                 } else {
                     format!("{error} · Retrying…")
                 };
@@ -1659,7 +1748,8 @@ impl Render for Raster {
                         .child(message),
                 )
             })
-            .when(self.rows.is_empty(), |d| {
+            .when(self.terminal, |d| d.child(graphics::terminal()))
+            .when(!self.terminal && self.rows.is_empty(), |d| {
                 let message = if self.history.current().is_none() {
                     if self.device.is_some() && self.error.is_some() {
                         "Choose a device above to edit or reconnect"
@@ -1686,7 +1776,7 @@ impl Render for Raster {
                         .child(message),
                 )
             })
-            .when(!self.rows.is_empty(), |d| {
+            .when(!self.terminal && !self.rows.is_empty(), |d| {
                 let list = uniform_list(
                     "processes",
                     self.rows.len(),
@@ -1725,6 +1815,7 @@ fn main() {
             KeyBinding::new("cmd-h", Hide, None),
             KeyBinding::new("cmd-f", Find, None),
             KeyBinding::new("cmd-p", TogglePause, None),
+            KeyBinding::new("cmd-j", ToggleTerminal, None),
             KeyBinding::new("cmd-d", Devices, None),
             KeyBinding::new("cmd-shift-d", AddDevice, None),
         ]);
@@ -1742,6 +1833,7 @@ fn main() {
                 items: vec![
                     MenuItem::action("Devices", Devices),
                     MenuItem::action("Add Device…", AddDevice),
+                    MenuItem::action("Toggle Remote Terminal", ToggleTerminal),
                     MenuItem::separator(),
                     MenuItem::action("Find App or Process", Find),
                     MenuItem::action("Pause or Resume", TogglePause),

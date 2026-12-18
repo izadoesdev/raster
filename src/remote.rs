@@ -6,7 +6,8 @@ use smol::{
     process::{Child, ChildStdout, Command, Stdio},
 };
 use std::{
-    ffi::{CStr, c_char},
+    ffi::{CStr, CString, c_char},
+    os::unix::ffi::OsStrExt,
     time::Duration,
 };
 
@@ -14,6 +15,14 @@ use std::{
 pub struct Device {
     pub target: String,
     pub windows: bool,
+    pub on_switch: OnSwitch,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OnSwitch {
+    Monitor,
+    Shell,
+    Tmux,
 }
 
 // Parse a destination, never a command line. Let OpenSSH resolve aliases and keys.
@@ -48,7 +57,18 @@ fn destination(input: &str) -> Option<(&str, Option<u16>)> {
 }
 
 unsafe extern "C" {
-    fn raster_device_menu(target: *mut c_char, capacity: usize, add: bool) -> i32;
+    fn raster_device_menu(
+        target: *mut c_char,
+        capacity: usize,
+        add: bool,
+        terminal: *mut i32,
+    ) -> i32;
+    fn raster_terminal_prepare(argv: *const *const c_char, count: usize);
+    fn raster_terminal_hide(disconnect: bool);
+}
+
+pub fn hide_terminal(disconnect: bool) {
+    unsafe { raster_terminal_hide(disconnect) };
 }
 
 #[unsafe(no_mangle)]
@@ -65,23 +85,30 @@ pub fn choose(current: Option<&Device>, add: bool) -> Option<Option<Device>> {
     if let Some(d) = current {
         target[..d.target.len()].copy_from_slice(d.target.as_bytes());
     }
-    // The native menu returns a NUL-terminated destination or a local/cancel choice.
-    let choice = unsafe { raster_device_menu(target.as_mut_ptr().cast(), target.len(), add) };
-    match choice {
-        0 => Some(None),
-        1 | 2 => {
-            let target = CStr::from_bytes_until_nul(&target)
-                .ok()?
-                .to_str()
-                .ok()?
-                .to_owned();
-            Some(Some(Device {
-                target,
-                windows: choice == 2,
-            }))
-        }
-        _ => None,
+    let mut terminal = 0;
+    let choice =
+        unsafe { raster_device_menu(target.as_mut_ptr().cast(), target.len(), add, &mut terminal) };
+    if choice == 0 {
+        return Some(None);
     }
+    if !matches!(choice, 1 | 2) {
+        return None;
+    }
+    let device = Device {
+        target: CStr::from_bytes_until_nul(&target)
+            .ok()?
+            .to_str()
+            .ok()?
+            .to_owned(),
+        windows: choice == 2,
+        on_switch: match terminal {
+            1 => OnSwitch::Shell,
+            2 if choice == 1 => OnSwitch::Tmux,
+            _ => OnSwitch::Monitor,
+        },
+    };
+    destination(&device.target)?;
+    Some(Some(device))
 }
 
 pub struct Session {
@@ -99,20 +126,11 @@ pub enum Failure {
 use Failure::{Retry, Stop};
 
 impl Device {
-    async fn connect(&self) -> Result<Session, Failure> {
-        let (address, port) = destination(&self.target).ok_or(Stop("Invalid SSH address"))?;
-        let (command, source) = if self.windows {
-            // PowerShell's stdin parser needs a blank line after the script block.
-            (
-                "powershell.exe -NoLogo -NoProfile -NonInteractive -Command -",
-                concat!(include_str!("windows.ps1"), "\n"),
-            )
-        } else {
-            ("python3 -u -", include_str!("linux.py"))
-        };
+    fn ssh(&self, interactive: bool) -> Option<Command> {
+        let (address, port) = destination(&self.target)?;
         let mut ssh = Command::new("/usr/bin/ssh");
         ssh.args([
-            "-T",
+            if interactive { "-t" } else { "-T" },
             "-x",
             "-S",
             "none",
@@ -125,12 +143,58 @@ impl Device {
             "-oConnectTimeout=6",
             "-oConnectionAttempts=1",
         ]);
+        if interactive {
+            ssh.args(["-oServerAliveInterval=15", "-oServerAliveCountMax=2"]);
+        }
         if let Some(port) = port {
             ssh.arg("-p").arg(port.to_string());
         }
-        let mut child = ssh
-            .arg("--")
-            .arg(address.replace(['[', ']'], ""))
+        ssh.arg("--").arg(address.replace(['[', ']'], ""));
+        Some(ssh)
+    }
+
+    pub fn tmux(&self) -> bool {
+        !self.windows && self.on_switch != OnSwitch::Shell
+    }
+
+    fn terminal_command(&self) -> Option<Command> {
+        let mut ssh = self.ssh(true)?;
+        if self.tmux() {
+            ssh.arg(concat!(
+                "command -v tmux >/dev/null || { ",
+                "echo 'Install tmux on this device or select Open SSH shell in Edit Device.'; exit 1; }; ",
+                "exec tmux new-session -A -s raster"
+            ));
+        }
+        Some(ssh)
+    }
+
+    pub fn open_terminal(&self) -> bool {
+        let Some(ssh) = self.terminal_command() else {
+            return false;
+        };
+        let args: Vec<_> = std::iter::once(ssh.get_program())
+            .chain(ssh.get_args())
+            .map(|s| CString::new(s.as_bytes()).expect("validated SSH argument"))
+            .collect();
+        let argv: Vec<_> = args.iter().map(|s| s.as_ptr()).collect();
+        unsafe { raster_terminal_prepare(argv.as_ptr(), argv.len()) };
+        true
+    }
+
+    async fn connect(&self) -> Result<Session, Failure> {
+        let (command, source) = if self.windows {
+            // PowerShell's stdin parser needs a blank line after the script block.
+            (
+                "powershell.exe -NoLogo -NoProfile -NonInteractive -Command -",
+                concat!(include_str!("windows.ps1"), "\n"),
+            )
+        } else {
+            ("python3 -u -", include_str!("linux.py"))
+        };
+        let mut child = self
+            .ssh(false)
+            .ok_or(Stop("Invalid SSH address"))?
             .arg(command)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -227,6 +291,42 @@ impl Session {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn terminal_preserves_the_destination_and_keeps_sampling_separate() {
+        let mut device = Device {
+            target: "dev@[::1]:2222".into(),
+            windows: false,
+            on_switch: OnSwitch::Tmux,
+        };
+        let ssh = device.terminal_command().unwrap();
+        let args: Vec<_> = ssh.get_args().map(|s| s.to_str().unwrap()).collect();
+        assert!(args.contains(&"-t"));
+        assert_eq!(
+            &args[args.len() - 5..args.len() - 1],
+            ["-p", "2222", "--", "dev@::1"]
+        );
+        assert!(
+            args.last()
+                .unwrap()
+                .ends_with("exec tmux new-session -A -s raster")
+        );
+        let sampler = device.ssh(false).unwrap();
+        assert!(sampler.get_args().any(|s| s == "-T"));
+        assert_eq!(sampler.get_args().last().unwrap(), "dev@::1");
+        for windows in [false, true] {
+            device.windows = windows;
+            device.on_switch = if windows {
+                OnSwitch::Monitor
+            } else {
+                OnSwitch::Shell
+            };
+            let shell = device.terminal_command().unwrap();
+            assert_eq!(shell.get_args().last().unwrap(), "dev@::1");
+        }
+        device.target = "dev'; touch never; #".into();
+        assert!(device.terminal_command().is_none());
+    }
 
     #[test]
     fn ssh_target_is_one_destination() {
