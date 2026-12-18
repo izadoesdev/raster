@@ -322,6 +322,22 @@ static NSDictionary *deviceSettings(id value) {
     return value;
 }
 
+void raster_saved_devices(void *context, void (*add)(void *, const char *, int)) {
+    @autoreleasepool {
+        // A command invoked outside the app bundle has no bundle defaults domain.
+        NSString *domain = NSBundle.mainBundle.bundleIdentifier ?: @"local.raster.monitor";
+        id devices = CFBridgingRelease(CFPreferencesCopyAppValue(
+            CFSTR("SSHDevices"), (__bridge CFStringRef)domain));
+        if (![devices isKindOfClass:NSDictionary.class]) return;
+        for (NSString *host in devices) {
+            NSDictionary *settings = deviceSettings(devices[host]);
+            if ([settings isKindOfClass:NSDictionary.class] &&
+                [settings[@"os"] isKindOfClass:NSNumber.class])
+                add(context, host.UTF8String, [settings[@"os"] intValue]);
+        }
+    }
+}
+
 int raster_device_menu(char *target, size_t capacity, bool add, int *terminal, bool *forget) {
     @autoreleasepool {
         NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;

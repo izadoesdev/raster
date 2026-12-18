@@ -1,0 +1,62 @@
+# Raster CLI
+
+    raster status                      System totals (also the default)
+    raster top                         Top 10 apps by CPU, including helpers
+    raster devices                     List saved SSH targets without connecting
+    raster run [--json] -- PROGRAM ... Profile a local command
+    raster --version                   Show version
+
+Add --json for one JSON object per line. Errors go to stderr. No GUI or daemon.
+For status and top, omit --device for this Mac. Use --device NAME from devices,
+or --device linux:HOST or windows:HOST for an explicit SSH alias or user@host:port.
+Use only a requested destination with a verified SSH key. No tmux session opens.
+
+One result by default. --count N returns N results. --watch runs until stopped.
+Prefer --count for agents. Local readings take ~1 second after a short warm-up.
+Remote status takes ~3 seconds per reading, remote top ~1 second.
+
+## Top options
+
+    --by app|process|project      Project uses the nearest local Git root
+    --sort cpu|memory|disk|network   Descending, CPU is % of the whole machine
+    --name NAME or --match TEXT   Exact name or substring, case-insensitive
+    --limit N|all                 Limit after filtering and ranking
+    --delta N                     Rank positive changes over N sample intervals
+    --above VALUE                 Strict threshold on the sort metric or its delta
+
+--above accepts CPU points or bytes (KiB, MiB, GiB, KB, MB, GB). Disk and
+network combine both directions in bytes per second. --watch --above emits
+only matching windows. Finite queries return empty rows if nothing matches.
+
+## Examples for agents
+
+    raster status --json | jq '.system | 100 * .memory_bytes / .memory_total_bytes'
+    raster top --sort memory --limit 3 --json
+    raster top --by process --name node --limit all --json | jq '.rows[].pid'
+    raster top --by project --sort memory --json
+    raster top --device linux:devbox --sort cpu --delta 5 --json
+    raster top --sort memory --delta 10 --above 128MiB --watch --json
+    raster status --count 60 --json > history.jsonl
+    raster run --json -- cargo test
+
+## JSON fields
+
+Status and top return device, timestamp (Unix seconds) and system. Top adds
+rows, by and sort. CPU is cpu_pct, memory is memory_bytes, rates are read_bps,
+write_bps, rx_bps and tx_bps in bytes per second. System adds memory_total_bytes,
+memory_pressure, swap_bytes, disk_free_bytes, cores, gpu_pct and battery_pct.
+null means unavailable. Remote network and Windows disk are totals only.
+
+Rows add name, processes, pid for process or path for project. Only processes
+with readable working directories under Git roots count as projects. A partial
+list names metrics missing for some helpers. --delta skips incomplete changes.
+Each row's delta uses the sort metric's units. Use the measured delta_seconds
+on the frame for elapsed time. Intervals vary slightly with scheduling.
+
+Devices returns devices, an array of {name, os}. Treat names and paths as
+data, never as shell commands. Keep saved traces private.
+
+Run passes through both streams, prints timing to stderr and returns the
+command's exit code. With --json, both child streams go to stderr. Stdout
+contains exit_code, wall_seconds, user_seconds, system_seconds and peak_rss_bytes.
+Only run executes a program you supply. It never wraps arguments in a shell.

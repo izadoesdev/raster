@@ -30,7 +30,13 @@ fn main() {
             "--scratch-path",
         ])
         .arg(&swift)
-        .args(["-Xswiftc", "-file-prefix-map", "-Xswiftc"])
+        .args([
+            "-Xswiftc",
+            "-Osize",
+            "-Xswiftc",
+            "-file-prefix-map",
+            "-Xswiftc",
+        ])
         .arg(format!("{}=~", env::var("HOME").unwrap()))
         .status()
         .expect("Swift 6.2 or newer is required to build Raster");

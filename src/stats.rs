@@ -1,4 +1,4 @@
-use std::{collections::HashMap, mem, process::Command, sync::Arc};
+use std::{collections::HashMap, mem, path::Path, process::Command, sync::Arc};
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -101,6 +101,51 @@ pub struct Group {
     pub app: bool,
     pub usage: Usage,
     pub members: Vec<Process>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum GroupBy {
+    App,
+    Process,
+    Project,
+}
+
+// Only project queries need a working directory. Never run git in another process's directory.
+fn project(pid: i32, cache: &mut HashMap<String, Option<Arc<str>>>) -> Option<Arc<str>> {
+    let mut info: libc::proc_vnodepathinfo = unsafe { mem::zeroed() };
+    let size = mem::size_of_val(&info) as i32;
+    let n = unsafe {
+        libc::proc_pidinfo(
+            pid,
+            libc::PROC_PIDVNODEPATHINFO,
+            0,
+            (&raw mut info).cast(),
+            size,
+        )
+    };
+    if n != size {
+        return None;
+    }
+    let path = info.pvi_cdir.vip_path.as_flattened();
+    // Darwin returns a fixed-size, NUL-terminated char array.
+    let bytes = unsafe { std::slice::from_raw_parts(path.as_ptr().cast(), path.len()) };
+    let cwd = std::ffi::CStr::from_bytes_until_nul(bytes)
+        .ok()?
+        .to_str()
+        .ok()?;
+    if !cwd.starts_with('/') {
+        return None;
+    }
+    cache
+        .entry(cwd.to_owned())
+        .or_insert_with(|| {
+            Path::new(cwd)
+                .ancestors()
+                .find(|p| p.join(".git").exists())?
+                .to_str()
+                .map(Arc::from)
+        })
+        .clone()
 }
 
 impl Group {
@@ -417,29 +462,35 @@ fn owner<'a>(p: &'a Counters, all: &'a HashMap<i32, Counters>) -> &'a str {
 }
 
 impl Sample {
-    pub fn collect(previous: Option<&Self>, summary: bool) -> Result<Self, &'static str> {
+    pub fn system(summary: bool) -> Result<Self, &'static str> {
         let mut machine: Machine = unsafe { mem::zeroed() };
         if !unsafe { raster_machine(&mut machine, summary) } || machine.cores < 1 {
             return Err("Cannot read hardware counters");
         }
         let timestamp = unsafe { libc::time(std::ptr::null_mut()) };
-        let mut processes = if summary {
-            HashMap::new()
-        } else {
-            processes(previous, machine.seconds_per_tick)?
-        };
-        let traffic = if summary { None } else { nettop() };
-        if let Some(values) = &traffic {
-            for (pid, p) in &mut processes {
-                p.network = Some(values.get(pid).copied().unwrap_or_default());
-            }
-        }
         Ok(Self {
             timestamp,
             machine,
-            processes,
-            network_ok: traffic.is_some(),
+            processes: HashMap::new(),
+            network_ok: false,
         })
+    }
+
+    pub fn collect(previous: Option<&Self>, summary: bool) -> Result<Self, &'static str> {
+        let mut sample = Self::system(summary)?;
+        if !summary {
+            sample.processes = processes(
+                previous.filter(|s| !s.processes.is_empty()),
+                sample.machine.seconds_per_tick,
+            )?;
+            if let Some(traffic) = nettop() {
+                sample.network_ok = true;
+                for (pid, p) in &mut sample.processes {
+                    p.network = Some(traffic.get(pid).copied().unwrap_or_default());
+                }
+            }
+        }
+        Ok(sample)
     }
 
     pub fn remote(data: &[u8]) -> Option<Self> {
@@ -521,11 +572,49 @@ impl Sample {
         })
     }
 
+    fn interval(&self, earlier: &Self) -> Option<f64> {
+        let dt = self.machine.uptime() - earlier.machine.uptime();
+        (dt > 0. && dt < 5.).then_some(dt)
+    }
+
+    pub fn continuous(&self, earlier: &Self) -> bool {
+        self.interval(earlier).is_some() && (0..=5).contains(&(self.timestamp - earlier.timestamp))
+    }
+
+    pub fn report_by(&self, previous: Option<&Self>, by: GroupBy) -> Report {
+        let mut report = self.report(previous);
+        if by == GroupBy::App {
+            return report;
+        }
+        let mut projects = HashMap::new();
+        let mut groups = HashMap::new();
+        for p in report.groups.into_iter().flat_map(|group| group.members) {
+            let key: Arc<str> = if by == GroupBy::Process {
+                format!("{}:{}", p.pid, self.processes[&p.pid].start).into()
+            } else {
+                let Some(root) = project(p.pid, &mut projects) else {
+                    continue;
+                };
+                root
+            };
+            let group = groups.entry(key.clone()).or_insert_with(|| Group {
+                key,
+                app: false,
+                usage: Usage::default(),
+                members: Vec::with_capacity(1),
+            });
+            group.usage.add(p.usage);
+            group.members.push(p);
+        }
+        report.groups = groups.into_values().collect();
+        report
+    }
+
     pub fn report(&self, previous: Option<&Self>) -> Report {
         let m = self.machine;
         // Use the sampled machine's clock so transport delays can't distort rates.
-        let dt = previous.map_or(0., |s| m.uptime() - s.machine.uptime());
-        let prev = previous.filter(|_| dt > 0. && dt < 5.);
+        let dt = previous.and_then(|s| self.interval(s)).unwrap_or_default();
+        let prev = previous.filter(|_| dt > 0.);
         let mut system = Usage {
             memory: m.used,
             ..Default::default()

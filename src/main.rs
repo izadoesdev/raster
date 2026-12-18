@@ -1,3 +1,4 @@
+mod cli;
 mod graphics;
 mod remote;
 mod stats;
@@ -172,6 +173,13 @@ impl stats::Group {
         metric.value(self.usage).is_some()
             && self.members.iter().any(|p| metric.value(p.usage).is_none())
     }
+
+    fn increase(&self, old: Option<&Self>, metric: Column) -> Option<f64> {
+        let measured = |g: &Self| metric.value(g.usage).filter(|_| !g.partial(metric));
+        // New groups started at zero. Existing groups with missing counters did not.
+        let change = measured(self)? - old.map_or(Some(0.), measured)?;
+        (change > 0.).then_some(change)
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -269,16 +277,11 @@ impl History {
         {
             return Err("App readings unavailable");
         }
-        let measured = |g: &stats::Group| metric.value(g.usage).filter(|_| !g.partial(metric));
         let old: HashMap<_, _> = before.groups.iter().map(|g| (&g.key, g)).collect();
         let mut changes = Vec::new();
         for group in &current.groups {
-            // New apps started at zero. An existing app with missing counters did not.
-            if let Some(now) = measured(group)
-                && let Some(baseline) = old.get(&group.key).map_or(Some(0.), |g| measured(g))
-                && now > baseline
-            {
-                changes.push((group.name(), now - baseline));
+            if let Some(change) = group.increase(old.get(&group.key).copied(), metric) {
+                changes.push((group.name(), change));
             }
         }
         changes.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(b.0)));
@@ -2067,6 +2070,7 @@ impl Render for Raster {
 }
 
 fn main() {
+    cli::dispatch();
     Application::new().run(|cx: &mut App| {
         updates::init(cx);
         cx.on_action(|_: &Quit, cx| cx.quit());

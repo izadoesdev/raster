@@ -57,6 +57,10 @@ fn destination(input: &str) -> Option<(&str, Option<u16>)> {
 }
 
 unsafe extern "C" {
+    fn raster_saved_devices(
+        context: *mut std::ffi::c_void,
+        add: extern "C" fn(*mut std::ffi::c_void, *const c_char, i32),
+    );
     fn raster_device_menu(
         target: *mut c_char,
         capacity: usize,
@@ -136,6 +140,47 @@ pub enum Failure {
 use Failure::{Retry, Stop};
 
 impl Device {
+    pub fn monitor(name: &str) -> Result<Self, &'static str> {
+        if let Some(device) = Self::saved().into_iter().find(|d| d.target == name) {
+            return Ok(device);
+        }
+        // Unsaved SSH targets require an explicit platform. Never guess after a typo.
+        if let Some((os, target)) = name.split_once(':')
+            && matches!(os, "linux" | "windows")
+        {
+            destination(target).ok_or("Invalid SSH target")?;
+            return Ok(Self {
+                target: target.into(),
+                windows: os == "windows",
+                on_switch: OnSwitch::Monitor,
+            });
+        }
+        Err("Unknown device. Use raster devices or specify linux:HOST or windows:HOST")
+    }
+
+    pub fn saved() -> Vec<Self> {
+        extern "C" fn add(context: *mut std::ffi::c_void, host: *const c_char, os: i32) {
+            if host.is_null() || !matches!(os, 1 | 2) {
+                return;
+            }
+            // The callback is synchronous and the host string belongs to the preferences dictionary.
+            let devices = unsafe { &mut *context.cast::<Vec<Device>>() };
+            if let Ok(target) = unsafe { CStr::from_ptr(host) }.to_str()
+                && destination(target).is_some()
+            {
+                devices.push(Device {
+                    target: target.into(),
+                    windows: os == 2,
+                    on_switch: OnSwitch::Monitor,
+                });
+            }
+        }
+        let mut devices = Vec::<Self>::new();
+        unsafe { raster_saved_devices((&raw mut devices).cast(), add) };
+        devices.sort_unstable_by(|a, b| a.target.cmp(&b.target));
+        devices
+    }
+
     fn ssh(&self, interactive: bool) -> Option<Command> {
         let (address, port) = destination(&self.target)?;
         let mut ssh = Command::new("/usr/bin/ssh");

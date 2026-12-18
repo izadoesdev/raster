@@ -1,9 +1,10 @@
 APP = target/Raster.app
+CLI = $(HOME)/.local/bin/raster
 DEST = $(HOME)/Applications/Raster.app
 VERSION := $(shell plutil -extract CFBundleShortVersionString raw -o - Info.plist)
 ARCHIVE = target/Raster-$(VERSION)-$(shell lipo -archs "$(APP)/Contents/MacOS/Raster").zip
 
-.PHONY: bundle install package
+.PHONY: bundle cli install package
 bundle:
 	cargo build --locked --release
 	mkdir -p "$(APP)/Contents/MacOS" "$(APP)/Contents/Resources"
@@ -13,6 +14,10 @@ bundle:
 	cp target/release/raster "$(APP)/Contents/MacOS/Raster"
 	codesign --force --sign - "$(APP)"
 	codesign --verify --strict "$(APP)"
+
+cli: bundle
+	mkdir -p "$(HOME)/.local/bin"
+	@test "$$(readlink "$(CLI)")" = "$(CURDIR)/$(APP)/Contents/MacOS/Raster" || ln -s "$(CURDIR)/$(APP)/Contents/MacOS/Raster" "$(CLI)"
 
 install: bundle
 	ditto "$(APP)" "$(DEST)"

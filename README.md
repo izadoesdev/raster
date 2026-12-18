@@ -15,6 +15,31 @@ The app is ad hoc signed and has no Apple notarization ticket. If macOS blocks t
 
 Use **Raster → Check for Updates…** to check manually. Homebrew installations can also check daily and install updates on quit. This is off by default.
 
+## CLI and coding agents
+
+The CLI is available from source. The Homebrew 0.2.2 release predates it. With the [build prerequisites](#build-from-source) installed, run `make cli` in this checkout. It links the same executable into `~/.local/bin`. Keep the checkout and add that directory to your PATH.
+
+```sh
+raster status
+raster top --by project --sort memory --limit 5
+raster top --device linux:devbox --sort cpu --delta 5
+raster run --json -- cargo test
+```
+
+Give coding agents the [CLI guide](CLI.md) or have them run `raster --help`. Both use the same text. Commands sample on demand and exit unless you pass `--watch`. No service runs in the background.
+
+### Record a trace or watch for growth
+
+This records a minute of local readings and finds the busiest sample with [jq](https://jqlang.org/). The second example prints only apps that gained more than 128 MiB in a ten-interval window. Stop a watch with Control-C.
+
+```sh
+raster status --count 60 --json > history.jsonl
+jq -s 'max_by(.system.cpu_pct)' history.jsonl
+raster top --sort memory --delta 10 --above 128MiB --watch
+```
+
+Raster stores no CLI history by default. Redirected traces can include private names and project paths. The project view reads local working directories on request and checks for a `.git` file or directory. It omits processes outside a checkout or with inaccessible directories.
+
 ## Inspect a spike
 
 Click a graph to see which apps increased their usage most over the preceding 10 seconds, or less when fewer samples are available. Drag through history or use the arrow keys. Click **Live** to return. Click a card heading to sort the process list.
