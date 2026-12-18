@@ -1,0 +1,59 @@
+# Raster
+
+Raster is a native macOS resource monitor built with Rust and [GPUI](https://www.gpui.rs/). It groups processes by app and shows CPU, memory, disk and network usage. You can also monitor Linux and Windows devices over SSH and open a terminal below the charts.
+
+## Install
+
+The [published build](https://github.com/izadoesdev/homebrew-tap/releases/latest) runs on Apple silicon with macOS Monterey or later.
+
+```sh
+brew install --cask izadoesdev/tap/raster
+open -a Raster
+```
+
+The app is ad hoc signed and has no Apple notarization ticket. If macOS blocks the first launch, see [Apple’s guidance](https://support.apple.com/en-us/102445).
+
+Use **Raster → Check for Updates…** to check manually. Homebrew installations can also check daily and install updates on quit. This is off by default.
+
+## Inspect a spike
+
+Click a graph to see which apps increased their usage most over the preceding 10 seconds, or less when fewer samples are available. Drag through history or use the arrow keys. Click **Live** to return. Click a card heading to sort the process list.
+
+Raster keeps the last 60 readings for each device in memory. When you switch devices, the chart shows a gap for the time away. Hiding or minimizing the window pauses per-app recording and refreshes the selected device’s CPU and memory in the menu bar every three seconds.
+
+## Connect a device
+
+1. Set up SSH key access and verify the host key in Terminal. Linux needs Python 3. Windows needs OpenSSH Server and PowerShell.
+2. Press **⌘⇧D**, choose the system and enter an SSH alias or `user@host:port`.
+3. Choose **Monitor only**, **Open SSH shell** or, on Linux with tmux installed, **Resume tmux session**.
+
+Press **⌘D** to switch devices and **⌘J** to switch between the terminal and process list. The tmux option creates or rejoins a session named `raster`. Jobs continue after disconnecting while the host stays awake. A VM on your Mac pauses when the Mac sleeps.
+
+Raster uses the system SSH client and streams a [Python](src/linux.py) or [PowerShell](src/windows.ps1) collector over standard input. No service installation is required. Remote network usage is device-wide. Windows disk usage is also device-wide.
+
+## Build from source
+
+Use an Apple silicon Mac with Rust and Cargo, Xcode with Swift 6.2 or newer, and the macOS SDK. The first build fetches dependencies from the checked-in Cargo and Swift package lockfiles.
+
+```sh
+git clone https://github.com/izadoesdev/raster.git
+cd raster
+make bundle
+open target/Raster.app
+```
+
+The local build stays in `target/`. You can run it alongside a Homebrew installation. Both copies use the same macOS preferences for saved devices.
+
+Run the checks before submitting a change.
+
+```sh
+cargo fmt --check
+cargo test --release --locked
+cargo clippy --release --locked --all-targets --no-deps -- -D warnings
+```
+
+The [Rust UI](src/main.rs) uses [AppKit and Core Animation](src/macos.m) for native controls and charts. [Sampling and app grouping](src/stats.rs) are separate from the [SSH connection](src/remote.rs) and the [SwiftTerm terminal](src/terminal/Terminal.swift).
+
+## License
+
+Raster is available under the [MIT License](LICENSE). Dependencies retain their own licenses. Each [binary release](https://github.com/izadoesdev/homebrew-tap/releases/latest) includes a separate third-party notices file.
