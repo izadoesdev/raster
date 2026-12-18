@@ -3,10 +3,12 @@ mod stats;
 
 use gpui::{prelude::*, *};
 use graphics::{Icons, graph, readout, shadow};
-use stats::{Report, Sample, Usage};
+use stats::{Pressure, Report, Sample, Usage};
 use std::{
+    cell::Cell,
     cmp::Ordering,
     collections::{HashMap, VecDeque},
+    rc::Rc,
     time::Duration,
 };
 
@@ -19,6 +21,26 @@ const MUTED: u32 = 0x8f919b;
 const GREEN: u32 = 0x72dfb0;
 const BLUE: u32 = 0x76aeff;
 const GIB: f64 = 1_073_741_824.;
+const HISTORY: usize = 60;
+
+impl Pressure {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Normal => "Normal",
+            Self::Warning => "Warning",
+            Self::Critical => "Critical",
+            Self::Unknown => "—",
+        }
+    }
+    fn color(self) -> u32 {
+        match self {
+            Self::Normal => GREEN,
+            Self::Warning => 0xffb869,
+            Self::Critical => 0xff837e,
+            Self::Unknown => MUTED,
+        }
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Column {
@@ -30,6 +52,12 @@ enum Column {
 }
 
 const METRICS: [Column; 4] = [Column::Cpu, Column::Memory, Column::Disk, Column::Network];
+
+#[derive(Clone)]
+struct ChartDrag {
+    metric: Column,
+    bounds: Rc<Cell<Bounds<Pixels>>>,
+}
 
 fn speed(n: u64) -> (String, &'static str) {
     let units = ["B/s", "KB/s", "MB/s", "GB/s", "TB/s"];
@@ -185,12 +213,70 @@ fn dot(color: u32) -> Div {
     div().size(px(6.)).rounded_full().bg(rgb(color))
 }
 
+#[derive(Default)]
+struct History {
+    frames: VecDeque<Report>,
+    incoming: VecDeque<Report>,
+    selected: Option<usize>,
+}
+
+impl History {
+    fn current(&self) -> Option<&Report> {
+        self.frames.get(self.index())
+    }
+
+    fn index(&self) -> usize {
+        self.selected
+            .unwrap_or_else(|| self.frames.len().saturating_sub(1))
+    }
+
+    fn trim(frames: &mut VecDeque<Report>) {
+        while frames.len() > HISTORY
+            || frames
+                .front()
+                .zip(frames.back())
+                .is_some_and(|(a, b)| b.timestamp - a.timestamp >= HISTORY as i64)
+        {
+            frames.pop_front();
+        }
+    }
+
+    fn record(&mut self, report: Report) {
+        // Don't move the graph under the pointer. Keep recording a fresh minute behind it.
+        let frames = if self.selected.is_some() {
+            &mut self.incoming
+        } else {
+            &mut self.frames
+        };
+        if frames.back().is_some_and(|r| r.system.cpu.is_none()) {
+            frames.pop_back();
+        }
+        frames.push_back(report);
+        Self::trim(frames);
+    }
+
+    fn resume(&mut self) {
+        self.selected = None;
+        self.frames.append(&mut self.incoming);
+        Self::trim(&mut self.frames);
+    }
+
+    fn time(&self) -> Option<String> {
+        let timestamp = self.frames.get(self.selected?)?.timestamp;
+        let mut time = std::mem::MaybeUninit::uninit();
+        let local = unsafe { libc::localtime_r(&timestamp, time.as_mut_ptr()).as_ref()? };
+        Some(format!(
+            "{:02}:{:02}:{:02}",
+            local.tm_hour, local.tm_min, local.tm_sec
+        ))
+    }
+}
+
 struct Raster {
     focus: FocusHandle,
     icons: Icons,
-    report: Option<Report>,
     error: Option<&'static str>,
-    history: VecDeque<Usage>,
+    history: History,
     paused: bool,
     filter: Filter,
     query: String,
@@ -232,7 +318,7 @@ impl Raster {
                 let result = cx
                     .background_executor()
                     .spawn(async move {
-                        Sample::collect().map(|current| {
+                        Sample::collect(previous.as_ref()).map(|current| {
                             let report = current.report(previous.as_ref());
                             (current, report)
                         })
@@ -247,16 +333,16 @@ impl Raster {
                         match result {
                             Ok((sample, report)) => {
                                 previous = Some(sample);
-                                if report.system.cpu.is_none() && v.report.is_some() {
+                                if report.system.cpu.is_none() && v.history.current().is_some() {
                                     return;
                                 }
-                                if v.history.len() == 60 {
-                                    v.history.pop_front();
+                                v.history.record(report);
+                                let recovered = v.error.take().is_some();
+                                if v.history.selected.is_none() {
+                                    v.rebuild(false);
+                                } else if !recovered {
+                                    return;
                                 }
-                                v.history.push_back(report.system);
-                                v.report = Some(report);
-                                v.error = None;
-                                v.rebuild(false);
                             }
                             Err(reason) => v.error = Some(reason),
                         }
@@ -277,9 +363,8 @@ impl Raster {
         Self {
             focus,
             icons: Icons::default(),
-            report: None,
             error: None,
-            history: VecDeque::new(),
+            history: History::default(),
             paused: false,
             filter: Filter::All,
             query: String::new(),
@@ -296,7 +381,10 @@ impl Raster {
     }
 
     fn detail(&self, detail: Detail) -> String {
-        match (detail, &self.report) {
+        match (detail, self.history.current()) {
+            (Detail::Pause, _) if self.history.selected.is_some() => {
+                "Return to live  ·  Space".into()
+            }
             (Detail::Pause, _) => if self.paused {
                 "Resume  ·  Space"
             } else {
@@ -304,10 +392,20 @@ impl Raster {
             }
             .into(),
             (_, None) => "Reading system usage…".into(),
-            (Detail::Chart(Column::Memory), _) => {
-                "Used RAM, excluding file cache and reclaimable pages".into()
+            (Detail::Chart(m), Some(r)) => {
+                let meaning = if m == Column::Memory {
+                    match r.machine.pressure() {
+                        Pressure::Normal => "Normal pressure · macOS is managing RAM efficiently",
+                        Pressure::Warning => "Memory pressure is rising",
+                        Pressure::Critical => "Critical memory pressure · close idle apps",
+                        Pressure::Unknown => "Memory pressure is unavailable",
+                    }
+                    .to_owned()
+                } else {
+                    m.detail(r.system)
+                };
+                format!("{meaning}\nDrag to rewind or use ← →")
             }
-            (Detail::Chart(m), Some(r)) => m.detail(r.system),
             (Detail::Cell(index, m), Some(r)) => {
                 let Some(&(i, j)) = self.rows.get(index) else {
                     return String::new();
@@ -331,7 +429,8 @@ impl Raster {
     }
 
     fn rebuild(&mut self, reset_scroll: bool) {
-        let Some(report) = &mut self.report else {
+        let index = self.history.index();
+        let Some(report) = self.history.frames.get_mut(index) else {
             return;
         };
         let (metric, desc) = (self.sort, self.descending);
@@ -389,7 +488,9 @@ impl Raster {
     }
 
     fn navigate(&mut self, key: &str, cx: &mut Context<Self>) {
-        let Some(r) = &self.report else { return };
+        let Some(r) = self.history.current() else {
+            return;
+        };
         if self.rows.is_empty() {
             return;
         }
@@ -439,9 +540,42 @@ impl Raster {
     }
 
     fn pause(&mut self, cx: &mut Context<Self>) {
-        self.paused = !self.paused;
+        if self.history.selected.is_some() {
+            self.paused = false;
+            self.history.resume();
+            self.rebuild(true);
+        } else {
+            self.paused = !self.paused;
+        }
         self.searching = false;
         cx.notify();
+    }
+
+    fn inspect(&mut self, metric: Column, index: usize, cx: &mut Context<Self>) {
+        if index >= self.history.frames.len()
+            || (self.history.selected == Some(index) && self.sort == metric)
+        {
+            return;
+        }
+        if self.sort != metric || self.history.selected.is_none() {
+            self.sort = metric;
+            self.descending = metric != Column::Name;
+        }
+        self.history.selected = Some(index);
+        self.searching = false;
+        self.rebuild(true);
+        cx.notify();
+    }
+
+    fn scrub(&mut self, drag: &ChartDrag, window: &mut Window, cx: &mut Context<Self>) {
+        let bounds = drag.bounds.get();
+        let x = (window.mouse_position().x - bounds.left()) / bounds.size.width;
+        let last = self.history.frames.len().saturating_sub(1);
+        self.inspect(
+            drag.metric,
+            (x.clamp(0., 1.) * last as f32).round() as usize,
+            cx,
+        );
     }
 
     fn key(&mut self, e: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
@@ -479,12 +613,25 @@ impl Raster {
             }
         } else if !k.modifiers.control {
             match k.key.as_str() {
+                "escape" if self.history.selected.is_some() && !self.searching => {
+                    self.history.resume();
+                }
                 "escape" => {
                     self.query.clear();
                     self.searching = false;
                 }
                 "enter" => self.searching = false,
                 "up" | "down" => return self.navigate(&k.key, cx),
+                "left" | "right" if !self.searching && self.cursor.is_none() => {
+                    let i = self.history.index();
+                    if k.key == "left" {
+                        return self.inspect(self.sort, i.saturating_sub(1), cx);
+                    }
+                    if i + 1 < self.history.frames.len() {
+                        return self.inspect(self.sort, i + 1, cx);
+                    }
+                    self.history.resume();
+                }
                 "left" | "right" if !self.searching => return self.navigate(&k.key, cx),
                 "backspace" if replace => self.query.clear(),
                 "backspace" => {
@@ -524,18 +671,26 @@ impl Raster {
     }
 
     fn title(&self, compact: bool, fullscreen: bool, cx: &mut Context<Self>) -> Div {
-        let (status, color) = if self.paused {
+        let time = self.history.time();
+        let inspecting = time.is_some();
+        let (status, color) = if let Some(t) = time.as_deref() {
+            (t, SECONDARY)
+        } else if self.paused {
             ("Paused", 0xffb869)
         } else if self.error.is_some() {
             ("Retrying", 0xff8d89)
-        } else if self.report.is_none() {
+        } else if self.history.current().is_none() {
             ("Starting", MUTED)
         } else {
             ("Live", GREEN)
         };
         line()
             .h(px(53.))
-            .child(readout(Some(format!("Raster, {status}"))))
+            .child(readout(Some(if inspecting {
+                format!("Raster, history at {status}. Space returns to live.")
+            } else {
+                format!("Raster, {status}")
+            })))
             .flex_none()
             .pl(px(if fullscreen { 18. } else { 91. }))
             .pr(px(19.))
@@ -553,7 +708,7 @@ impl Raster {
                             .child("Raster"),
                     )
                     .when(!compact, |d| {
-                        d.when_some(self.report.as_ref(), |d, r| {
+                        d.when_some(self.history.current(), |d, r| {
                             d.child(
                                 div()
                                     .text_color(rgb(MUTED))
@@ -570,19 +725,24 @@ impl Raster {
             .child(
                 line()
                     .gap(px(9.))
-                    .child(dot(color))
+                    .child(if inspecting {
+                        self.icons.get("clock.arrow.circlepath", 14., color)
+                    } else {
+                        dot(color)
+                    })
                     .child(
                         div()
                             .text_size(px(12.))
                             .text_color(rgb(SECONDARY))
-                            .child(status),
+                            .child(status.to_owned()),
                     )
                     .child(
                         line()
                             .id("pause")
                             .ml(px(4.))
                             .justify_center()
-                            .w(px(32.))
+                            .w(px(if inspecting { 62. } else { 32. }))
+                            .gap(px(5.))
                             .h(px(26.))
                             .rounded(px(5.))
                             .bg(rgb(0x28292d))
@@ -594,44 +754,65 @@ impl Raster {
                             .on_click(cx.listener(|v, _, _, cx| v.pause(cx)))
                             .tooltip(tip(cx, Detail::Pause))
                             .child(self.icons.get(
-                                if self.paused {
+                                if inspecting || self.paused {
                                     "play.fill"
                                 } else {
                                     "pause.fill"
                                 },
-                                11.,
-                                TEXT,
-                            )),
+                                if inspecting { 9. } else { 11. },
+                                if inspecting { GREEN } else { TEXT },
+                            ))
+                            .when(inspecting, |d| {
+                                d.child(div().text_size(px(12.)).child("Live"))
+                            }),
                     ),
             )
     }
 
     fn card(&self, metric: Column, compact: bool, cx: &mut Context<Self>) -> Stateful<Div> {
         let color = metric.color();
-        let mut samples: Vec<_> = self
+        let bounds = Rc::new(Cell::default());
+        let samples: Vec<_> = self
             .history
+            .frames
             .iter()
-            .map(|u| metric.value(*u).map(|v| v as f32))
+            .map(|r| metric.value(r.system).map(|v| v as f32))
             .collect();
         let peak = samples.iter().flatten().copied().fold(0f32, f32::max);
-        let system = self.report.as_ref().map_or(Usage::default(), |r| r.system);
-        let (value, unit) = if self.report.is_none() {
+        let system = self
+            .history
+            .current()
+            .map_or(Usage::default(), |r| r.system);
+        let (value, unit) = if self.history.current().is_none() {
             ("—".to_owned(), "")
         } else {
             metric.display(system, true)
         };
         let max = match metric {
-            Column::Memory => self.report.as_ref().map_or(1., |r| r.machine.ram as f32),
+            Column::Memory => self.history.current().map_or(1., |r| r.machine.ram as f32),
             Column::Cpu => (peak * 1.15).clamp(30., 100.),
             _ => (peak * 1.1).max(1.),
         };
-        if samples.first().is_some_and(Option::is_none) {
-            samples.remove(0);
-        }
-        let unit = match (metric, &self.report) {
+        let mut warnings = Vec::new();
+        let pressure = if metric == Column::Memory {
+            for (i, r) in self.history.frames.iter().enumerate() {
+                let p = r.machine.pressure();
+                if matches!(p, Pressure::Warning | Pressure::Critical) {
+                    warnings.push((i, p.color()));
+                }
+            }
+            self.history.current().map(|r| r.machine.pressure())
+        } else {
+            None
+        };
+        let unit = match (metric, self.history.current()) {
             (Column::Memory, Some(r)) => format!("/ {:.0} GB", r.machine.ram as f64 / GIB),
             _ => unit.to_owned(),
         };
+        let mut description = format!("{} {value} {unit}", metric.label());
+        if let Some(p) = pressure {
+            description.push_str(&format!(", memory pressure {}", p.label()));
+        }
         line()
             .flex_col()
             .items_start()
@@ -648,8 +829,19 @@ impl Raster {
             .cursor_pointer()
             .hover(|s| s.bg(rgb(0x222326)).border_color(rgb(0x4a4b50)))
             .on_click(cx.listener(move |v, _, _, cx| v.order(metric, cx)))
-            .tooltip(tip(cx, Detail::Chart(metric)))
-            .child(readout(Some(format!("{} {value} {unit}", metric.label()))))
+            .when(samples.len() > 1, |d| {
+                d.on_drag(
+                    ChartDrag {
+                        metric,
+                        bounds: bounds.clone(),
+                    },
+                    |_, _, _, cx| cx.new(|_| Empty),
+                )
+            })
+            .when(self.history.selected.is_none(), |d| {
+                d.tooltip(tip(cx, Detail::Chart(metric)))
+            })
+            .child(readout(Some(description)))
             .child(
                 line()
                     .w_full()
@@ -664,7 +856,26 @@ impl Raster {
                             .text_size(px(13.))
                             .text_color(rgb(0xd2d3d8))
                             .child(metric.label()),
-                    ),
+                    )
+                    .when_some(pressure, |d, p| {
+                        d.child(
+                            line()
+                                .flex_1()
+                                .justify_end()
+                                .gap(px(4.))
+                                .child(dot(p.color()))
+                                .child(
+                                    div()
+                                        .text_size(px(11.))
+                                        .text_color(rgb(if p == Pressure::Normal {
+                                            SECONDARY
+                                        } else {
+                                            p.color()
+                                        }))
+                                        .child(p.label()),
+                                ),
+                        )
+                    }),
             )
             .child(
                 line()
@@ -686,7 +897,14 @@ impl Raster {
                             .child(unit),
                     ),
             )
-            .child(graph(samples, max, color))
+            .child(graph(
+                samples,
+                max,
+                color,
+                self.history.selected,
+                warnings,
+                bounds,
+            ))
     }
 
     fn cards(&self, compact: bool, cx: &mut Context<Self>) -> Div {
@@ -894,7 +1112,7 @@ impl Raster {
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
         let (group_index, child_index) = self.rows[index];
-        let group = &self.report.as_ref().unwrap().groups[group_index];
+        let group = &self.history.current().unwrap().groups[group_index];
         let child = child_index.map(|j| &group.members[j]);
         let expanded = self
             .rows
@@ -1079,7 +1297,7 @@ impl Raster {
             .bg(rgb(0x191a1c))
             .text_color(rgb(SECONDARY))
             .text_size(px(11.5))
-            .when_some(self.report.as_ref(), |d, r| {
+            .when_some(self.history.current(), |d, r| {
                 let m = r.machine;
                 let count = r.groups.iter().filter(|g| g.app).count();
                 let status = if !r.network_ok {
@@ -1175,6 +1393,11 @@ impl Render for Raster {
             }))
             .on_action(cx.listener(|v, _: &TogglePause, _, cx| v.pause(cx)))
             .on_key_down(cx.listener(Self::key))
+            .on_drag_move::<ChartDrag>(cx.listener(|v, e: &DragMoveEvent<ChartDrag>, w, cx| {
+                v.scrub(&e.drag(cx).clone(), w, cx);
+            }))
+            // A fast drag can go straight from drag start to mouse up.
+            .on_drop(cx.listener(Self::scrub))
             .child(self.title(compact, window.is_fullscreen(), cx))
             .child(self.cards(compact, cx))
             .child(self.toolbar(narrow, cx))
@@ -1190,7 +1413,7 @@ impl Render for Raster {
                 )
             })
             .when(self.rows.is_empty(), |d| {
-                let message = if self.report.is_none() {
+                let message = if self.history.current().is_none() {
                     if self.error.is_some() {
                         "Waiting for macOS…"
                     } else {
@@ -1290,4 +1513,41 @@ fn main() {
         .expect("unable to open Raster");
         cx.activate(true);
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{HISTORY, History, Report, Usage};
+
+    #[test]
+    fn history_stays_fixed_while_live_samples_roll_over() {
+        let mut history = History::default();
+        let frame = |timestamp| Report {
+            timestamp,
+            machine: unsafe { std::mem::zeroed() },
+            system: Usage {
+                cpu: Some(1.),
+                ..Default::default()
+            },
+            groups: vec![],
+            count: 0,
+            network_ok: true,
+        };
+        let minute = HISTORY as i64;
+        for t in 0..=minute {
+            history.record(frame(t));
+        }
+        history.selected = Some(0);
+        for t in minute + 1..=minute * 2 + 1 {
+            history.record(frame(t));
+        }
+        assert_eq!(history.current().unwrap().timestamp, 1);
+        assert_eq!(history.incoming.len(), HISTORY);
+        history.resume();
+        assert_eq!(history.current().unwrap().timestamp, minute * 2 + 1);
+        assert_eq!(history.frames.len(), HISTORY);
+        assert_eq!(history.frames[0].timestamp, minute + 2);
+        history.record(frame(minute * 4));
+        assert_eq!(history.frames.len(), 1);
+    }
 }

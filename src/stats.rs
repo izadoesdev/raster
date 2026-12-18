@@ -18,6 +18,7 @@ pub struct Machine {
     pub gpu: i32,
     pub battery: i32,
     pub cores: i32,
+    pressure: u32,
     chip: [u8; 96],
 }
 
@@ -25,7 +26,25 @@ unsafe extern "C" {
     fn raster_machine(machine: *mut Machine) -> bool;
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Pressure {
+    Normal,
+    Warning,
+    Critical,
+    Unknown,
+}
+
 impl Machine {
+    pub fn pressure(&self) -> Pressure {
+        // The sysctl returns DISPATCH_MEMORYPRESSURE flags, not XNU's internal level.
+        match self.pressure {
+            1 => Pressure::Normal,
+            2 => Pressure::Warning,
+            4 => Pressure::Critical,
+            _ => Pressure::Unknown,
+        }
+    }
+
     pub fn chip(&self) -> &str {
         std::str::from_utf8(&self.chip)
             .unwrap_or("Mac")
@@ -76,6 +95,7 @@ pub struct Group {
 }
 
 pub struct Report {
+    pub timestamp: libc::time_t,
     pub machine: Machine,
     pub system: Usage,
     pub groups: Vec<Group>,
@@ -85,6 +105,8 @@ pub struct Report {
 
 struct Counters {
     path: String,
+    executable: String,
+    coalition: Option<u64>,
     parent: i32,
     start: u64,
     cpu_seconds: f64,
@@ -95,6 +117,7 @@ struct Counters {
 
 pub struct Sample {
     at: Instant,
+    timestamp: libc::time_t,
     machine: Machine,
     processes: HashMap<i32, Counters>,
     network_ok: bool,
@@ -139,20 +162,56 @@ fn nettop() -> Option<HashMap<i32, Pair>> {
     Some(text.lines().skip(1).filter_map(net_row).collect())
 }
 
-fn executable(pid: i32, path: &str) -> String {
-    if path.starts_with('/') {
-        return path.to_owned();
-    }
+fn executable(pid: i32) -> String {
     let mut buf = [0u8; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
     let n = unsafe { libc::proc_pidpath(pid, buf.as_mut_ptr().cast(), buf.len() as u32) };
-    if n > 0 {
-        String::from_utf8_lossy(&buf[..n as usize]).into_owned()
-    } else {
-        path.to_owned()
+    String::from_utf8_lossy(&buf[..n.max(0) as usize]).into_owned()
+}
+
+fn resource_coalition(pid: i32) -> Option<u64> {
+    // XNU proc_info_private.h: resource and jetsam IDs followed by three reserved words.
+    const PROC_PIDCOALITIONINFO: i32 = 20;
+    let mut ids = [0u64; 5];
+    let size = mem::size_of_val(&ids) as i32;
+    let n =
+        unsafe { libc::proc_pidinfo(pid, PROC_PIDCOALITIONINFO, 0, ids.as_mut_ptr().cast(), size) };
+    // Never infer an app from launchd's system coalition or an unrecognized ABI.
+    (n == size && ids[0] > 1).then_some(ids[0])
+}
+
+fn rusage(pid: i32) -> Option<libc::rusage_info_v2> {
+    let mut r = unsafe { mem::zeroed::<libc::rusage_info_v2>() };
+    let ok = unsafe { libc::proc_pid_rusage(pid, libc::RUSAGE_INFO_V2, (&raw mut r).cast()) } == 0;
+    ok.then_some(r)
+}
+
+fn native_counters(
+    pid: i32,
+    parent: i32,
+    path: String,
+    executable: String,
+    r: libc::rusage_info_v2,
+    scale: f64,
+) -> Counters {
+    let mut ticks = r.ri_user_time + r.ri_system_time;
+    if pid == std::process::id() as i32 {
+        // Our short-lived ps and nettop helpers exit between snapshots.
+        ticks += r.ri_child_user_time + r.ri_child_system_time;
+    }
+    Counters {
+        path,
+        executable,
+        parent,
+        coalition: resource_coalition(pid),
+        start: r.ri_proc_start_abstime,
+        cpu_seconds: ticks as f64 * scale,
+        memory: r.ri_phys_footprint,
+        disk: Some([r.ri_diskio_bytesread, r.ri_diskio_byteswritten]),
+        network: None,
     }
 }
 
-fn read_process(line: &str, seconds_per_tick: f64) -> Option<(i32, Counters)> {
+fn read_process(line: &str, scale: f64) -> Option<(i32, Counters)> {
     let mut rest = line.trim_start();
     let mut next = || {
         let (value, tail) = rest.split_once(char::is_whitespace)?;
@@ -166,43 +225,162 @@ fn read_process(line: &str, seconds_per_tick: f64) -> Option<(i32, Counters)> {
     if parent == std::process::id() as i32 && rest == "/bin/ps" {
         return None;
     }
-    let path = executable(pid, rest);
-    let mut r: libc::rusage_info_v2 = unsafe { mem::zeroed() };
-    // libproc takes a pointer to the struct for the requested flavor, despite its opaque typedef.
-    let ok = unsafe { libc::proc_pid_rusage(pid, libc::RUSAGE_INFO_V2, (&raw mut r).cast()) } == 0;
-    let mut data = Counters {
-        parent,
-        path,
-        start: r.ri_proc_start_abstime,
-        memory: r.ri_phys_footprint,
-        cpu_seconds: (r.ri_user_time + r.ri_system_time) as f64 * seconds_per_tick,
-        disk: ok.then_some([r.ri_diskio_bytesread, r.ri_diskio_byteswritten]),
-        network: None,
+    let usage = rusage(pid);
+    let physical = if usage.is_some() || !rest.starts_with('/') {
+        executable(pid)
+    } else {
+        String::new()
     };
-    // Our short-lived ps and nettop helpers exit between snapshots.
-    if ok && pid == std::process::id() as i32 {
-        data.cpu_seconds +=
-            (r.ri_child_user_time + r.ri_child_system_time) as f64 * seconds_per_tick;
+    let path = if !rest.starts_with('/') && !physical.is_empty() {
+        physical.clone()
+    } else {
+        rest.to_owned()
+    };
+    if let Some(r) = usage {
+        return Some((pid, native_counters(pid, parent, path, physical, r, scale)));
     }
-    if !ok {
-        // macOS restricts other users' task counters. ps still exposes CPU time and RSS.
-        let (min, sec) = time.split_once(':')?;
-        data.cpu_seconds = min.parse::<f64>().ok()? * 60.0 + sec.parse::<f64>().ok()?;
-        data.memory = rss * 1024;
+    // macOS restricts other users' task counters. ps still exposes CPU time and RSS.
+    let (min, sec) = time.split_once(':')?;
+    Some((
+        pid,
+        Counters {
+            path,
+            executable: physical,
+            parent,
+            coalition: resource_coalition(pid),
+            start: 0,
+            memory: rss * 1024,
+            cpu_seconds: min.parse::<f64>().ok()? * 60.0 + sec.parse::<f64>().ok()?,
+            disk: None,
+            network: None,
+        },
+    ))
+}
+
+fn refresh(pid: i32, old: &Counters, scale: f64) -> Option<Counters> {
+    if old.start == 0 || old.executable.is_empty() {
+        return None;
     }
-    Some((pid, data))
+    let r = rusage(pid)?;
+    // ps preserves launch paths inside app bundles. Only reuse one for the same executable
+    // and process lifetime. The parent can change when a process is reparented.
+    let physical = executable(pid);
+    if old.start != r.ri_proc_start_abstime || old.executable != physical {
+        return None;
+    }
+    let mut b: libc::proc_bsdshortinfo = unsafe { mem::zeroed() };
+    let size = mem::size_of_val(&b) as i32;
+    let n = unsafe {
+        libc::proc_pidinfo(
+            pid,
+            libc::PROC_PIDT_SHORTBSDINFO,
+            0,
+            (&raw mut b).cast(),
+            size,
+        )
+    };
+    (n == size && b.pbsi_pid == pid as u32).then(|| {
+        native_counters(
+            pid,
+            b.pbsi_ppid as i32,
+            old.path.clone(),
+            physical,
+            r,
+            scale,
+        )
+    })
+}
+
+fn process_ids() -> Option<Vec<i32>> {
+    let estimate = unsafe { libc::proc_listallpids(std::ptr::null_mut(), 0) };
+    if estimate <= 0 {
+        return None;
+    }
+    let mut ids = vec![0; estimate as usize + 128];
+    let size = mem::size_of_val(&ids[..]).try_into().ok()?;
+    let n = unsafe { libc::proc_listallpids(ids.as_mut_ptr().cast(), size) };
+    // When the list grew to fill the buffer, use the full ps scan instead of losing rows.
+    if n <= 0 || n as usize >= ids.len() {
+        return None;
+    }
+    ids.truncate(n as usize);
+    Some(ids)
+}
+
+fn processes(
+    previous: Option<&Sample>,
+    scale: f64,
+) -> Result<HashMap<i32, Counters>, &'static str> {
+    let mut all = HashMap::new();
+    let mut needed = Vec::new();
+    if let Some(old) = previous
+        && let Some(ids) = process_ids()
+    {
+        for pid in ids.into_iter().filter(|pid| *pid > 0) {
+            // Read our own child CPU time at the same point after ps each interval.
+            if pid != std::process::id() as i32
+                && let Some(p) = old.processes.get(&pid).and_then(|p| refresh(pid, p, scale))
+            {
+                all.insert(pid, p);
+            } else {
+                needed.push(pid.to_string());
+            }
+        }
+        if needed.is_empty() && !all.is_empty() {
+            return Ok(all);
+        }
+    }
+    let mut command = Command::new("/bin/ps");
+    if needed.is_empty() {
+        command.arg("-Aww");
+    } else {
+        command.args(["-ww", "-p", &needed.join(",")]);
+    }
+    let list = command
+        .env("LC_ALL", "C")
+        .args(["-o", "pid=,ppid=,rss=,time=,comm="])
+        .output();
+    match list {
+        Ok(output) if output.status.success() => {
+            let known = all.len();
+            all.extend(
+                String::from_utf8_lossy(&output.stdout)
+                    .lines()
+                    .filter_map(|s| read_process(s, scale)),
+            );
+            if all.len() > known {
+                return Ok(all);
+            }
+        }
+        _ if needed.is_empty() => return Err("Cannot read running processes"),
+        _ => {}
+    }
+    if needed.is_empty() {
+        Err("No process readings returned")
+    } else {
+        processes(None, scale)
+    }
 }
 
 fn base(path: &str) -> &str {
     path.rsplit('/').next().unwrap_or(path)
 }
 
+fn bundle(path: &str) -> Option<&str> {
+    let (prefix, _) = path.split_once(".app/")?;
+    Some(&path[..prefix.len() + 4])
+}
+
+fn is_app(key: &str) -> bool {
+    key.ends_with(".app") && (!key.starts_with("/System/Library/") || key.ends_with("/Finder.app"))
+}
+
 fn owner<'a>(p: &'a Counters, all: &'a HashMap<i32, Counters>) -> &'a str {
     let mut current = p;
     // Prefer the outer bundle, then follow the launch tree for unbundled tools.
     for _ in 0..all.len() {
-        if let Some((bundle, _)) = current.path.split_once(".app/") {
-            return &current.path[..bundle.len() + 4];
+        if let Some(key) = bundle(&current.path) {
+            return key;
         }
         if current.parent <= 1 {
             break;
@@ -216,26 +394,14 @@ fn owner<'a>(p: &'a Counters, all: &'a HashMap<i32, Counters>) -> &'a str {
 }
 
 impl Sample {
-    pub fn collect() -> Result<Self, &'static str> {
+    pub fn collect(previous: Option<&Self>) -> Result<Self, &'static str> {
         let mut machine: Machine = unsafe { mem::zeroed() };
         if !unsafe { raster_machine(&mut machine) } || machine.cores < 1 {
             return Err("Cannot read hardware counters");
         }
         let at = Instant::now();
-        let list = Command::new("/bin/ps")
-            .env("LC_ALL", "C")
-            .args(["-Aww", "-o", "pid=,ppid=,rss=,time=,comm="])
-            .output()
-            .ok()
-            .filter(|o| o.status.success())
-            .ok_or("Cannot read running processes")?;
-        let mut processes: HashMap<_, _> = String::from_utf8_lossy(&list.stdout)
-            .lines()
-            .filter_map(|s| read_process(s, machine.seconds_per_tick))
-            .collect();
-        if processes.is_empty() {
-            return Err("No process readings returned");
-        }
+        let timestamp = unsafe { libc::time(std::ptr::null_mut()) };
+        let mut processes = processes(previous, machine.seconds_per_tick)?;
         let traffic = nettop();
         if let Some(values) = &traffic {
             for (pid, p) in &mut processes {
@@ -244,6 +410,7 @@ impl Sample {
         }
         Ok(Self {
             at,
+            timestamp,
             machine,
             processes,
             network_ok: traffic.is_some(),
@@ -265,6 +432,17 @@ impl Sample {
             system.cpu = (total != 0).then(|| 100. * busy as f64 / total as f64);
             system.disk = rate([m.read, m.write], [old.read, old.write], dt);
             system.network = rate([m.received, m.sent], [old.received, old.sent], dt);
+        }
+        // XPC and WebKit helpers can be launched by launchd outside their app bundle.
+        // Ambiguous coalitions are never used to pick a winner.
+        let mut apps = HashMap::new();
+        for p in self.processes.values() {
+            if let (Some(id), Some(key)) = (p.coalition, bundle(&p.path).filter(|k| is_app(k))) {
+                let candidate = apps.entry(id).or_insert(Some(key));
+                if *candidate != Some(key) {
+                    *candidate = None;
+                }
+            }
         }
         let mut groups: HashMap<&str, Group> = HashMap::new();
         for (&pid, p) in &self.processes {
@@ -291,17 +469,22 @@ impl Sample {
                     }
                 }
             }
-            let key = owner(p, &self.processes);
+            let mut key = owner(p, &self.processes);
+            if !is_app(key)
+                && let Some(Some(app)) = p.coalition.and_then(|id| apps.get(&id))
+            {
+                key = app;
+            }
             let group = groups
                 .entry(key)
                 .and_modify(|g| g.usage.add(usage))
                 .or_insert_with(|| Group {
                     key: key.to_owned(),
                     name: base(key).trim_end_matches(".app").to_owned(),
-                    app: key.ends_with(".app")
-                        && (!key.starts_with("/System/Library/") || key.ends_with("/Finder.app")),
+                    app: is_app(key),
                     usage,
-                    members: Vec::new(),
+                    // Most groups have one process. Avoid reserving four per snapshot.
+                    members: Vec::with_capacity(1),
                 });
             group.members.push(Process {
                 name: base(&p.path).to_owned(),
@@ -310,6 +493,7 @@ impl Sample {
             });
         }
         Report {
+            timestamp: self.timestamp,
             machine: m,
             system,
             groups: groups.into_values().collect(),
@@ -339,6 +523,8 @@ mod tests {
         let process = |parent, path: &str| Counters {
             parent,
             path: path.to_owned(),
+            executable: path.to_owned(),
+            coalition: None,
             start: 42,
             memory: 2000,
             cpu_seconds: 1.,
@@ -351,6 +537,7 @@ mod tests {
         let mut sample = Sample {
             machine,
             at: Instant::now(),
+            timestamp: 100,
             network_ok: true,
             processes: HashMap::from([
                 (2, process(1, "/Applications/Art.app/Contents/MacOS/Art")),
@@ -368,6 +555,7 @@ mod tests {
         let mut previous = Sample {
             machine,
             at: sample.at,
+            timestamp: sample.timestamp,
             processes: HashMap::new(),
             network_ok: true,
         };
@@ -404,6 +592,48 @@ mod tests {
                 .cpu
                 .is_none()
         );
+
+        // A detached helper follows its sole app, but shared coalitions are ambiguous.
+        for pid in [2, 3, 5] {
+            sample.processes.get_mut(&pid).unwrap().coalition = Some(12);
+        }
+        let linked = sample.report(Some(&previous));
+        assert_eq!(linked.groups.len(), 1);
+        assert_eq!(linked.groups[0].members.len(), sample.processes.len());
+        assert_eq!(linked.groups[0].usage.memory, 12_000);
+        let mut other = process(1, "/Applications/Editor.app/Contents/MacOS/Editor");
+        other.coalition = Some(12);
+        sample.processes.insert(8, other);
+        let shared = sample.report(Some(&previous));
+        assert_eq!(shared.groups.len(), 3);
+        let tool = shared.groups.iter().find(|g| !g.app).unwrap();
+        assert_eq!(tool.members.len(), 1);
+        assert_eq!(tool.members[0].pid, 5);
+        assert_eq!(
+            shared.groups.iter().map(|g| g.usage.memory).sum::<u64>(),
+            14_000
+        );
+    }
+
+    #[test]
+    fn refresh_rejects_reused_pids_and_changed_executables() {
+        let pid = std::process::id() as i32;
+        let mut old = native_counters(
+            pid,
+            1,
+            "launch path".into(),
+            executable(pid),
+            rusage(pid).unwrap(),
+            1.,
+        );
+        let current = refresh(pid, &old, 1.).unwrap();
+        assert_eq!(current.path, old.path);
+        assert_eq!(current.parent, unsafe { libc::getppid() });
+        old.start += 1;
+        assert!(refresh(pid, &old, 1.).is_none());
+        old.start -= 1;
+        old.executable.push_str(".previous");
+        assert!(refresh(pid, &old, 1.).is_none());
     }
 
     #[test]
@@ -426,14 +656,14 @@ mod tests {
                 + secs(children.ru_stime)
         };
         let pid = std::process::id() as i32;
-        let first = Sample::collect().unwrap();
+        let first = Sample::collect(None).unwrap();
         let started = cpu_clock();
         let memory = vec![0xabu8; 16 * 1024 * 1024];
         let now = Instant::now();
         while now.elapsed().as_millis() < 350 {
             std::hint::spin_loop();
         }
-        let second = Sample::collect().unwrap();
+        let second = Sample::collect(Some(&first)).unwrap();
         let elapsed = cpu_clock() - started;
         let report = second.report(Some(&first));
         std::hint::black_box(&memory);

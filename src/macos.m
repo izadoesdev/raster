@@ -14,6 +14,7 @@ typedef struct {
     uint64_t ticks;
     double seconds_per_tick;
     int32_t gpu, battery, cores;
+    uint32_t pressure;
     char chip[96];
 } Machine;
 
@@ -101,6 +102,10 @@ bool raster_machine(Machine *m) {
         m->cores = (int32_t)NSProcessInfo.processInfo.activeProcessorCount;
         size_t len = sizeof(m->chip);
         sysctlbyname("machdep.cpu.brand_string", m->chip, &len, NULL, 0);
+        len = sizeof(m->pressure);
+        if (sysctlbyname("kern.memorystatus_vm_pressure_level", &m->pressure, &len, NULL, 0)) {
+            m->pressure = 0;
+        }
         struct xsw_usage swap;
         len = sizeof(swap);
         m->swap = sysctlbyname("vm.swapusage", &swap, &len, NULL, 0) ? UINT64_MAX : swap.xsu_used;
@@ -150,7 +155,7 @@ void raster_readout(const char *value, double x, double y, double width, double 
         view.accessibilityElement = YES;
         view.accessibilityRole = NSAccessibilityGroupRole;
         view.accessibilityLabel = @"System usage";
-        view.accessibilityHelp = @"Command F searches. Tab changes the filter. Command 1 through 4 sorts by CPU, memory, disk or network. Arrow keys select and expand rows. Space pauses updates.";
+        view.accessibilityHelp = @"Command F searches. Tab changes the filter. Command 1 through 4 sorts by CPU, memory, disk or network. Left and right browse history. Up and down select rows, then right expands and left collapses. Space pauses or returns to live.";
     }
     if (!value) {
         if (items.count > next) [items removeObjectsInRange:NSMakeRange(next, items.count - next)];

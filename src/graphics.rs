@@ -1,6 +1,12 @@
 use gpui::{prelude::*, *};
 use image::{Frame, RgbaImage};
-use std::{cell::RefCell, collections::HashMap, ffi::CString, sync::Arc};
+use std::{
+    cell::{Cell, RefCell},
+    collections::HashMap,
+    ffi::CString,
+    rc::Rc,
+    sync::Arc,
+};
 
 unsafe extern "C" {
     fn raster_icon(key: *const libc::c_char, pixels: *mut u8, side: i32) -> bool;
@@ -75,14 +81,21 @@ pub fn shadow() -> Vec<BoxShadow> {
     ]
 }
 
-pub fn graph(samples: Vec<Option<f32>>, ceiling: f32, color: u32) -> impl IntoElement {
+pub fn graph(
+    samples: Vec<Option<f32>>,
+    ceiling: f32,
+    color: u32,
+    selected: Option<usize>,
+    warnings: Vec<(usize, u32)>,
+    chart_bounds: Rc<Cell<Bounds<Pixels>>>,
+) -> impl IntoElement {
     const BAYER: [[u8; 4]; 4] = [[0, 8, 2, 10], [12, 4, 14, 6], [3, 11, 1, 9], [15, 7, 13, 5]];
     canvas(
-        |_, _, _| (),
+        move |bounds, _, _| chart_bounds.set(bounds),
         move |bounds, _, window, _| {
             let cols = (f32::from(bounds.size.width) / 2.).ceil() as usize;
             let rows = (f32::from(bounds.size.height) / 2.) as usize;
-            if rows < 2 || cols < 2 || samples.is_empty() {
+            if rows < 3 || cols < 3 || samples.is_empty() {
                 return;
             }
             let mut prev = None;
@@ -113,6 +126,38 @@ pub fn graph(samples: Vec<Option<f32>>, ceiling: f32, color: u32) -> impl IntoEl
                     if (BAYER[y % 4][x % 4] as f32 + 0.5) / 16. < 0.13 + h * h * 0.72 {
                         draw(y, 1, 0.20 + 0.58 * h, window);
                     }
+                }
+            }
+            let step = bounds.size.width / (samples.len() - 1).max(1) as f32;
+            for (index, tint) in warnings {
+                let x = bounds.left() + step * (index as f32 - 0.5);
+                window.paint_quad(fill(
+                    Bounds::new(
+                        point(x, bounds.bottom() - px(2.)),
+                        size(step.ceil(), px(2.)),
+                    ),
+                    rgb(tint),
+                ));
+            }
+            if let Some(i) = selected {
+                let x = (bounds.left() + step * i as f32)
+                    .clamp(bounds.left() + px(2.), bounds.right() - px(2.));
+                window.paint_quad(fill(
+                    Bounds::new(point(x, bounds.top()), size(px(1.), bounds.size.height)),
+                    rgba(0xffffffab),
+                ));
+                if let Some(value) = samples[i] {
+                    let y = bounds.bottom()
+                        - (bounds.size.height - px(2.)) * (value / ceiling).clamp(0., 1.)
+                        - px(1.);
+                    let y = y.clamp(bounds.top() + px(3.), bounds.bottom() - px(3.));
+                    window.paint_quad(
+                        fill(
+                            Bounds::new(point(x - px(2.5), y - px(3.)), size(px(6.), px(6.))),
+                            rgb(0xffffff),
+                        )
+                        .corner_radii(px(3.)),
+                    );
                 }
             }
         },
