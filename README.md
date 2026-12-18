@@ -21,12 +21,15 @@ The CLI is available from source. The Homebrew 0.2.2 release predates it. With t
 
 ```sh
 raster status
-raster top --by project --sort memory --limit 5
+raster top --fields pid,memory_bytes --limit 3
+raster top --fields path,processes,memory_bytes --limit 5
 raster top --device linux:devbox --sort cpu --delta 5
 raster run --json -- cargo test
 ```
 
 Give coding agents the [CLI guide](CLI.md) or have them run `raster --help`. Both use the same text. Commands sample on demand and exit unless you pass `--watch`. No service runs in the background.
+
+Use `--fields` for small JSON responses. The two memory examples above need only one reading and skip collecting per-process network traffic. CPU and I/O rates still use two readings. Use `--json` alone for the full report.
 
 ### Record a trace or watch for growth
 

@@ -82,21 +82,38 @@ static void network(Machine *m) {
     }
 }
 
+// Concurrent monitors can receive identical cached HOST_CPU_LOAD_INFO samples.
+static bool cpuTotals(host_t host, Machine *m) {
+    natural_t cores;
+    processor_info_array_t stats;
+    mach_msg_type_number_t count;
+    if (host_processor_info(host, PROCESSOR_CPU_LOAD_INFO, &cores, &stats, &count) != KERN_SUCCESS)
+        return false;
+    bool valid = cores > 0 && count / PROCESSOR_CPU_LOAD_INFO_COUNT == cores;
+    processor_cpu_load_info_t cpu = (processor_cpu_load_info_t)stats;
+    if (valid) {
+        for (natural_t i = 0; i < cores; ++i) {
+            unsigned int *ticks = cpu[i].cpu_ticks;
+            m->busy += (uint64_t)ticks[CPU_STATE_USER] + ticks[CPU_STATE_SYSTEM] + ticks[CPU_STATE_NICE];
+            m->idle += ticks[CPU_STATE_IDLE];
+        }
+    }
+    vm_deallocate(mach_task_self(), (vm_address_t)stats, count * sizeof(*stats));
+    return valid;
+}
+
 bool raster_machine(Machine *m, bool summary) {
     @autoreleasepool {
         host_t host = mach_host_self();
-        host_cpu_load_info_data_t cpu;
         vm_statistics64_data_t vm;
-        mach_msg_type_number_t nc = HOST_CPU_LOAD_INFO_COUNT, nv = HOST_VM_INFO64_COUNT;
-        bool ok = host_statistics(host, HOST_CPU_LOAD_INFO, (host_info_t)&cpu, &nc) == KERN_SUCCESS
+        mach_msg_type_number_t nv = HOST_VM_INFO64_COUNT;
+        bool ok = cpuTotals(host, m)
                && host_statistics64(host, HOST_VM_INFO64, (host_info64_t)&vm, &nv) == KERN_SUCCESS;
         mach_port_deallocate(mach_task_self(), host);
         mach_timebase_info_data_t timebase;
         if (!ok || mach_timebase_info(&timebase) != KERN_SUCCESS) return false;
         m->ticks = mach_absolute_time();
         m->seconds_per_tick = 1e-9 * timebase.numer / timebase.denom;
-        m->busy = (uint64_t)cpu.cpu_ticks[CPU_STATE_USER] + cpu.cpu_ticks[CPU_STATE_SYSTEM] + cpu.cpu_ticks[CPU_STATE_NICE];
-        m->idle = cpu.cpu_ticks[CPU_STATE_IDLE];
         m->ram = NSProcessInfo.processInfo.physicalMemory;
         // File-backed cache and purgeable pages can be reclaimed.
         m->used = ((uint64_t)vm.internal_page_count + vm.wire_count + vm.compressor_page_count - vm.purgeable_count) * vm_kernel_page_size;

@@ -7,12 +7,18 @@
     raster --version                   Show version
 
 Add --json for one JSON object per line. Errors go to stderr. No GUI or daemon.
+For a smaller result, use --fields KEY,KEY on status or top. It implies JSON.
+Status selects system keys. Top selects row keys and omits the system summary.
+On top, pid selects processes, path selects Git projects, and a single metric
+selects its sort order. Explicit --by and --sort take precedence.
+
 For status and top, omit --device for this Mac. Use --device NAME from devices,
 or --device linux:HOST or windows:HOST for an explicit SSH alias or user@host:port.
 Use only a requested destination with a verified SSH key. No tmux session opens.
 
 One result by default. --count N returns N results. --watch runs until stopped.
-Prefer --count for agents. Local readings take ~1 second after a short warm-up.
+Prefer --count for agents. Readings that need no rates start immediately.
+CPU and I/O rates require two samples. Local readings repeat every second.
 Remote status takes ~3 seconds per reading, remote top ~1 second.
 
 ## Top options
@@ -30,7 +36,10 @@ only matching windows. Finite queries return empty rows if nothing matches.
 
 ## Examples for agents
 
-    raster status --json | jq '.system | 100 * .memory_bytes / .memory_total_bytes'
+    raster status --fields memory_bytes,memory_total_bytes
+    raster top --fields pid,memory_bytes --limit 3
+    raster top --fields path,memory_bytes,processes
+    raster top --fields path,memory_bytes,processes --name .
     raster top --sort memory --limit 3 --json
     raster top --by process --name node --limit all --json | jq '.rows[].pid'
     raster top --by project --sort memory --json
@@ -41,15 +50,19 @@ only matching windows. Finite queries return empty rows if nothing matches.
 
 ## JSON fields
 
-Status and top return device, timestamp (Unix seconds) and system. Top adds
+Full status and top return device, timestamp (Unix seconds) and system. Top adds
 rows, by and sort. CPU is cpu_pct, memory is memory_bytes, rates are read_bps,
 write_bps, rx_bps and tx_bps in bytes per second. System adds memory_total_bytes,
 memory_pressure, swap_bytes, disk_free_bytes, cores, gpu_pct and battery_pct.
 null means unavailable. Remote network and Windows disk are totals only.
 
 Rows add name, processes, pid for process or path for project. Only processes
-with readable working directories under Git roots count as projects. A partial
-list names metrics missing for some helpers. --delta skips incomplete changes.
+with readable working directories under Git roots count as projects. Use
+--name . for the current checkout, or --name with a path to distinguish
+same-named roots. This resolves symlinks and nested directories.
+The sampling process is excluded. Shells and other pipeline tools still count.
+The partial list flags metrics missing for some helpers. --delta skips
+incomplete changes.
 Each row's delta uses the sort metric's units. Use the measured delta_seconds
 on the frame for elapsed time. Intervals vary slightly with scheduling.
 

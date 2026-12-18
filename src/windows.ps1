@@ -40,7 +40,7 @@
             disk = if ($disk) { $disk.DiskReadBytesPerSec, $disk.DiskWriteBytesPerSec }
             network = $network
             processes = @(foreach ($p in $processes) {
-                if (!$p.ProcessId -or !$p.Name -or !$p.CreationDate -or $null -eq $p.KernelModeTime -or
+                if (!$p.ProcessId -or $p.ProcessId -eq $PID -or !$p.Name -or !$p.CreationDate -or $null -eq $p.KernelModeTime -or
                     $null -eq $p.UserModeTime -or $null -eq $p.WorkingSetSize) { continue }
                 $seconds = ($p.KernelModeTime + $p.UserModeTime) / 1e7
                 # Windows process I/O includes pipes and sockets, so it can't stand in for disk traffic.

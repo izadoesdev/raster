@@ -110,6 +110,10 @@ pub enum GroupBy {
     Project,
 }
 
+pub fn project_root(dir: &Path) -> Option<&Path> {
+    dir.ancestors().find(|p| p.join(".git").exists())
+}
+
 // Only project queries need a working directory. Never run git in another process's directory.
 fn project(pid: i32, cache: &mut HashMap<String, Option<Arc<str>>>) -> Option<Arc<str>> {
     let mut info: libc::proc_vnodepathinfo = unsafe { mem::zeroed() };
@@ -138,13 +142,7 @@ fn project(pid: i32, cache: &mut HashMap<String, Option<Arc<str>>>) -> Option<Ar
     }
     cache
         .entry(cwd.to_owned())
-        .or_insert_with(|| {
-            Path::new(cwd)
-                .ancestors()
-                .find(|p| p.join(".git").exists())?
-                .to_str()
-                .map(Arc::from)
-        })
+        .or_insert_with(|| project_root(Path::new(cwd))?.to_str().map(Arc::from))
         .clone()
 }
 
@@ -477,20 +475,42 @@ impl Sample {
     }
 
     pub fn collect(previous: Option<&Self>, summary: bool) -> Result<Self, &'static str> {
-        let mut sample = Self::system(summary)?;
-        if !summary {
-            sample.processes = processes(
-                previous.filter(|s| !s.processes.is_empty()),
-                sample.machine.seconds_per_tick,
-            )?;
-            if let Some(traffic) = nettop() {
-                sample.network_ok = true;
-                for (pid, p) in &mut sample.processes {
-                    p.network = Some(traffic.get(pid).copied().unwrap_or_default());
-                }
+        if summary {
+            return Self::system(true);
+        }
+        let mut sample = Self::system(false)?;
+        sample.read_processes(previous, true)?;
+        Ok(sample)
+    }
+
+    pub fn cli_top(
+        previous: Option<&Self>,
+        rows_only: bool,
+        network: bool,
+    ) -> Result<Self, &'static str> {
+        let mut sample = Self::system(rows_only)?;
+        sample.read_processes(previous, network)?;
+        // Omit this observer only. A separately running Raster desktop app is real usage.
+        sample.processes.remove(&(std::process::id() as i32));
+        Ok(sample)
+    }
+
+    fn read_processes(
+        &mut self,
+        previous: Option<&Self>,
+        network: bool,
+    ) -> Result<(), &'static str> {
+        self.processes = processes(
+            previous.filter(|s| !s.processes.is_empty()),
+            self.machine.seconds_per_tick,
+        )?;
+        if network && let Some(traffic) = nettop() {
+            self.network_ok = true;
+            for (pid, p) in &mut self.processes {
+                p.network = Some(traffic.get(pid).copied().unwrap_or_default());
             }
         }
-        Ok(sample)
+        Ok(())
     }
 
     pub fn remote(data: &[u8]) -> Option<Self> {
@@ -581,36 +601,11 @@ impl Sample {
         self.interval(earlier).is_some() && (0..=5).contains(&(self.timestamp - earlier.timestamp))
     }
 
-    pub fn report_by(&self, previous: Option<&Self>, by: GroupBy) -> Report {
-        let mut report = self.report(previous);
-        if by == GroupBy::App {
-            return report;
-        }
-        let mut projects = HashMap::new();
-        let mut groups = HashMap::new();
-        for p in report.groups.into_iter().flat_map(|group| group.members) {
-            let key: Arc<str> = if by == GroupBy::Process {
-                format!("{}:{}", p.pid, self.processes[&p.pid].start).into()
-            } else {
-                let Some(root) = project(p.pid, &mut projects) else {
-                    continue;
-                };
-                root
-            };
-            let group = groups.entry(key.clone()).or_insert_with(|| Group {
-                key,
-                app: false,
-                usage: Usage::default(),
-                members: Vec::with_capacity(1),
-            });
-            group.usage.add(p.usage);
-            group.members.push(p);
-        }
-        report.groups = groups.into_values().collect();
-        report
+    pub fn report(&self, previous: Option<&Self>) -> Report {
+        self.report_by(previous, GroupBy::App)
     }
 
-    pub fn report(&self, previous: Option<&Self>) -> Report {
+    pub fn report_by(&self, previous: Option<&Self>, by: GroupBy) -> Report {
         let m = self.machine;
         // Use the sampled machine's clock so transport delays can't distort rates.
         let dt = previous.and_then(|s| self.interval(s)).unwrap_or_default();
@@ -629,15 +624,21 @@ impl Sample {
         // XPC and WebKit helpers can be launched by launchd outside their app bundle.
         // Ambiguous coalitions are never used to pick a winner.
         let mut apps = HashMap::new();
-        for p in self.processes.values() {
-            if let (Some(id), Some(key)) = (p.coalition, bundle(&p.path).filter(|k| is_app(k))) {
-                let candidate = apps.entry(id).or_insert(Some(key));
-                if *candidate != Some(key) {
-                    *candidate = None;
+        if by == GroupBy::App {
+            for p in self.processes.values() {
+                if let (Some(id), Some(key)) = (p.coalition, bundle(&p.path).filter(|k| is_app(k)))
+                {
+                    let candidate = apps.entry(id).or_insert(Some(key));
+                    if *candidate != Some(key) {
+                        *candidate = None;
+                    }
                 }
             }
         }
-        let mut groups: HashMap<&str, Group> = HashMap::new();
+        let mut groups = Vec::new();
+        let mut projects = HashMap::new();
+        let mut by_project = HashMap::new();
+        let mut by_app = HashMap::new();
         for (&pid, p) in &self.processes {
             let mut usage = Usage {
                 memory: p.memory,
@@ -664,38 +665,62 @@ impl Sample {
                     }
                 }
             }
-            let mut key = owner(p, &self.processes);
-            if !is_app(key)
-                && let Some(Some(app)) = p.coalition.and_then(|id| apps.get(&id))
-            {
-                key = app;
-            }
-            let group = groups
-                .entry(key)
-                .and_modify(|g| g.usage.add(usage))
-                .or_insert_with(|| Group {
-                    key: if key == p.path.as_ref() {
-                        p.path.clone()
-                    } else {
-                        key.into()
-                    },
-                    app: p.remote_user.unwrap_or_else(|| is_app(key)),
-                    usage,
-                    // Most groups have one process. Avoid reserving four per snapshot.
-                    members: Vec::with_capacity(1),
-                });
-            group.members.push(Process {
+            let member = Process {
                 path: p.path.clone(),
                 pid,
                 usage,
-            });
+            };
+            let group = match by {
+                GroupBy::Process => {
+                    groups.push(Group {
+                        key: format!("{pid}:{}", p.start).into(),
+                        app: false,
+                        usage,
+                        members: vec![member],
+                    });
+                    continue;
+                }
+                GroupBy::Project => {
+                    let Some(root) = project(pid, &mut projects) else {
+                        continue;
+                    };
+                    by_project.entry(root).or_insert_with_key(|root| Group {
+                        key: root.clone(),
+                        app: false,
+                        usage: Usage::default(),
+                        members: Vec::with_capacity(1),
+                    })
+                }
+                GroupBy::App => {
+                    let mut key = owner(p, &self.processes);
+                    if !is_app(key)
+                        && let Some(Some(app)) = p.coalition.and_then(|id| apps.get(&id))
+                    {
+                        key = app;
+                    }
+                    by_app.entry(key).or_insert_with(|| Group {
+                        key: if key == p.path.as_ref() {
+                            p.path.clone()
+                        } else {
+                            key.into()
+                        },
+                        app: p.remote_user.unwrap_or_else(|| is_app(key)),
+                        usage: Usage::default(),
+                        members: Vec::with_capacity(1),
+                    })
+                }
+            };
+            group.usage.add(usage);
+            group.members.push(member);
         }
+        groups.extend(by_app.into_values());
+        groups.extend(by_project.into_values());
         Report {
             timestamp: self.timestamp,
             previous_tick: prev.map(|s| s.machine.uptime()),
             machine: m,
             system,
-            groups: groups.into_values().collect(),
+            groups,
             count: self.processes.len(),
             network_ok: self.network_ok,
         }
@@ -880,13 +905,17 @@ mod tests {
 
     #[test]
     fn menu_only_reads_mac_totals_without_application_data() {
-        let first = Sample::collect(None, true).unwrap();
-        std::thread::sleep(std::time::Duration::from_millis(60));
-        let second = Sample::collect(Some(&first), true).unwrap();
-        let report = second.report(Some(&first));
-        assert!(report.system.cpu.is_some());
-        assert!(report.system.memory > 0 && report.machine.ram >= report.system.memory);
-        assert!(report.groups.is_empty() && !report.network_ok);
+        // Exercise a burst of queries from several monitors sharing the same host.
+        let mut first = Sample::collect(None, true).unwrap();
+        for _ in 0..16 {
+            std::thread::sleep(std::time::Duration::from_millis(35));
+            let second = Sample::collect(Some(&first), true).unwrap();
+            let report = second.report(Some(&first));
+            assert!((0.0..=100.0).contains(&report.system.cpu.unwrap()));
+            assert!(report.system.memory > 0 && report.machine.ram >= report.system.memory);
+            assert!(report.groups.is_empty() && !report.network_ok);
+            first = second;
+        }
     }
 
     #[test]

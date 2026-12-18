@@ -54,7 +54,11 @@ fn execute(args: &[OsString]) -> Result<i32> {
         .first()
         .map_or(Some("status"), |s| s.to_str())
         .ok_or("Invalid command")?;
-    let rest = args.get(1..).unwrap_or_default();
+    let (cmd, rest) = if cmd.starts_with("--") && !matches!(cmd, "--version" | "--help") {
+        ("status", args)
+    } else {
+        (cmd, args.get(1..).unwrap_or_default())
+    };
     if matches!(cmd, "help" | "--help" | "-h") || rest == ["--help"] || rest == ["-h"] {
         write!(out, "{HELP}")?;
     } else if cmd == "--version" && rest.is_empty() {
@@ -97,7 +101,8 @@ fn execute(args: &[OsString]) -> Result<i32> {
     Ok(0)
 }
 
-struct Query {
+struct Query<'a> {
+    fields: Vec<&'a str>,
     top: bool,
     json: bool,
     device: Option<Device>,
@@ -158,10 +163,21 @@ fn reader_closed() -> bool {
     unsafe { libc::poll(&mut fd, 1, 0) > 0 && fd.revents & (libc::POLLHUP | libc::POLLERR) != 0 }
 }
 
-impl Query {
-    fn parse(top: bool, args: &[&str]) -> Result<Self> {
+fn metric(field: &str) -> Option<Column> {
+    match field {
+        "cpu_pct" => Some(Column::Cpu),
+        "memory_bytes" => Some(Column::Memory),
+        "read_bps" | "write_bps" => Some(Column::Disk),
+        "rx_bps" | "tx_bps" => Some(Column::Network),
+        _ => None,
+    }
+}
+
+impl<'a> Query<'a> {
+    fn parse(top: bool, args: &[&'a str]) -> Result<Self> {
         let mut q = Self {
             top,
+            fields: Vec::new(),
             json: false,
             device: None,
             count: Some(1),
@@ -187,6 +203,10 @@ impl Query {
             };
             match flag {
                 "--json" => q.json = true,
+                "--fields" => {
+                    q.fields.extend(value()?.split(',').map(str::trim));
+                    q.json = true;
+                }
                 "--device" => device = Some(value()?),
                 "--watch" => q.count = None,
                 "--count" => q.count = Some(positive(value()?, flag)?),
@@ -216,14 +236,55 @@ impl Query {
                         return Err("Use one --match or --name filter".into());
                     }
                     q.exact = flag == "--name";
-                    q.search = value()?.to_lowercase();
+                    q.search = value()?.to_owned();
                 }
                 "--delta" if top => q.delta = positive(value()?, flag)?,
                 "--above" if top => above = Some(value()?),
                 _ => return Err(format!("Unexpected option {flag:?}").into()),
             }
         }
+        if top && !args.contains(&"--by") {
+            if q.fields.contains(&"pid") {
+                q.by = GroupBy::Process;
+            } else if q.fields.contains(&"path") {
+                q.by = GroupBy::Project;
+            }
+        }
+        if top && !args.contains(&"--sort") {
+            let mut metrics = q.fields.iter().filter_map(|key| metric(key));
+            if let Some(first) = metrics.next()
+                && metrics.all(|m| m == first)
+            {
+                q.sort = first;
+            }
+        }
+        for &field in &q.fields {
+            let valid = match field {
+                "name" | "processes" => top,
+                "pid" => top && q.by == GroupBy::Process,
+                "path" => top && q.by == GroupBy::Project,
+                "delta" => q.delta > 0,
+                "memory_total_bytes" | "swap_bytes" | "disk_free_bytes" | "cores" | "gpu_pct"
+                | "battery_pct" | "memory_pressure" => !top,
+                _ => metric(field).is_some(),
+            };
+            if !valid {
+                return Err(format!("Invalid field {field:?} for this query").into());
+            }
+        }
         q.above = above.map(|v| threshold(v, q.sort)).transpose()?;
+        if q.by == GroupBy::Project
+            && q.exact
+            && (q.search.contains('/') || matches!(q.search.as_str(), "." | ".."))
+        {
+            let directory = Path::new(&q.search).canonicalize()?;
+            q.search = crate::stats::project_root(&directory)
+                .and_then(Path::to_str)
+                .ok_or("No Git project found at this path")?
+                .to_owned();
+        } else {
+            q.search = q.search.to_lowercase();
+        }
         if let Some(name) = device {
             if q.by == GroupBy::Project {
                 return Err("Project grouping requires local working directories".into());
@@ -239,7 +300,28 @@ impl Query {
         Ok(q)
     }
 
+    fn needs(&self, column: Column) -> bool {
+        self.fields.is_empty()
+            || self.top && column == self.sort
+            || self
+                .fields
+                .iter()
+                .any(|field| metric(field) == Some(column))
+    }
+
+    fn select(&self, record: &mut Value) {
+        if !self.fields.is_empty() {
+            record
+                .as_object_mut()
+                .unwrap()
+                .retain(|key, _| self.fields.contains(&key.as_str()));
+        }
+    }
+
     async fn sample(&self, out: &mut impl Write) -> Result<()> {
+        let network = self.needs(Column::Network);
+        let rates = network || self.needs(Column::Disk) || self.needs(Column::Cpu);
+        let samples_needed = if rates { 2 } else { 1 };
         let mut session = None;
         let mut previous = None;
         let mut deadline = Instant::now();
@@ -263,23 +345,30 @@ impl Query {
             } else {
                 smol::Timer::at(deadline).await;
                 deadline = Instant::now()
-                    + Duration::from_millis(if previous.is_none() { 400 } else { 1000 });
+                    + Duration::from_millis(if rates && previous.is_none() {
+                        400
+                    } else {
+                        1000
+                    });
                 // Rates need two full samples at each end. Skip ps, nettop and Git
                 // lookups between them, keeping only the machine clock to detect gaps.
-                if self.top && remaining <= 2 {
-                    Sample::collect(previous.as_ref(), false)?
+                if self.top && remaining <= samples_needed {
+                    Sample::cli_top(previous.as_ref(), !self.fields.is_empty(), network)?
                 } else {
                     Sample::system(self.top)?
                 }
             };
-            if let Some(prev) = previous.as_ref() {
-                if !current.continuous(prev) {
-                    return Err("Sampling gap. Restart the reading".into());
-                }
+            if previous
+                .as_ref()
+                .is_some_and(|prev| !current.continuous(prev))
+            {
+                return Err("Sampling gap. Restart the reading".into());
+            }
+            if !rates || previous.is_some() {
                 if remaining > 1 {
                     remaining -= 1;
                 } else {
-                    let report = current.report_by(Some(prev), self.by);
+                    let report = current.report_by(previous.as_ref(), self.by);
                     if self.delta == 0 || baseline.is_some() {
                         self.write(&report, baseline.as_ref(), out)?;
                         emitted += 1;
@@ -305,6 +394,25 @@ impl Query {
         }
     }
 
+    fn matches(&self, g: &Group) -> bool {
+        if self.search.is_empty() {
+            return true;
+        }
+        if self.by == GroupBy::Project && self.search.contains('/') {
+            return if self.exact {
+                g.key.as_ref() == self.search
+            } else {
+                g.key.to_lowercase().contains(&self.search)
+            };
+        }
+        let name = self.name(g).to_lowercase();
+        if self.exact {
+            name == self.search
+        } else {
+            name.contains(&self.search)
+        }
+    }
+
     fn write(&self, r: &Report, before: Option<&Report>, out: &mut impl Write) -> Result<()> {
         let device = self.device.as_ref().map_or("local", |d| d.target.as_str());
         let old: HashMap<_, _> = before
@@ -313,13 +421,7 @@ impl Query {
             .map(|g| (&g.key, g))
             .collect();
         let mut rows = Vec::new();
-        for g in &r.groups {
-            if !self.search.is_empty() {
-                let name = self.name(g).to_lowercase();
-                if (self.exact && name != self.search) || !name.contains(&self.search) {
-                    continue;
-                }
-            }
+        for g in r.groups.iter().filter(|g| self.matches(g)) {
             let score = if before.is_some() {
                 let Some(up) = g.increase(old.get(&g.key).copied(), self.sort) else {
                     continue;
@@ -344,17 +446,21 @@ impl Query {
 
         let m = r.machine;
         if self.json {
-            let mut system = metrics(r.system);
-            system["memory_total_bytes"] = m.ram.into();
-            system["swap_bytes"] = (m.swap != u64::MAX).then_some(m.swap).into();
-            system["disk_free_bytes"] = (m.available != u64::MAX).then_some(m.available).into();
-            system["cores"] = m.cores.into();
-            system["gpu_pct"] = (m.gpu >= 0).then_some(m.gpu).into();
-            system["battery_pct"] = (m.battery >= 0).then_some(m.battery).into();
-            system["memory_pressure"] = (m.pressure() != Pressure::Unknown)
-                .then(|| m.pressure().label())
-                .into();
-            let mut frame = json!({"device":device,"timestamp":r.timestamp,"system":system});
+            let mut frame = json!({"device":device,"timestamp":r.timestamp});
+            if !self.top || self.fields.is_empty() {
+                let mut system = metrics(r.system);
+                system["memory_total_bytes"] = m.ram.into();
+                system["swap_bytes"] = (m.swap != u64::MAX).then_some(m.swap).into();
+                system["disk_free_bytes"] = (m.available != u64::MAX).then_some(m.available).into();
+                system["cores"] = m.cores.into();
+                system["gpu_pct"] = (m.gpu >= 0).then_some(m.gpu).into();
+                system["battery_pct"] = (m.battery >= 0).then_some(m.battery).into();
+                system["memory_pressure"] = (m.pressure() != Pressure::Unknown)
+                    .then(|| m.pressure().label())
+                    .into();
+                self.select(&mut system);
+                frame["system"] = system;
+            }
             if self.top {
                 frame["by"] = match self.by {
                     GroupBy::App => "app",
@@ -380,9 +486,10 @@ impl Query {
                     if before.is_some() {
                         row["delta"] = score.into()
                     }
+                    self.select(&mut row);
                     let partial: Vec<_> = METRICS
                         .iter()
-                        .filter(|&&c| g.partial(c))
+                        .filter(|&&c| self.needs(c) && g.partial(c))
                         .map(|c| c.label().to_lowercase())
                         .collect();
                     if !partial.is_empty() {
@@ -453,8 +560,11 @@ impl Query {
 }
 
 fn metrics(u: Usage) -> Value {
-    json!({"cpu_pct":u.cpu,"memory_bytes":u.memory,"read_bps":u.disk.map(|p|p[0]),"write_bps":u.disk.map(|p|p[1]),
-        "rx_bps":u.network.map(|p|p[0]),"tx_bps":u.network.map(|p|p[1])})
+    json!({
+        "cpu_pct":u.cpu, "memory_bytes":u.memory,
+        "read_bps":u.disk.map(|p|p[0]), "write_bps":u.disk.map(|p|p[1]),
+        "rx_bps":u.network.map(|p|p[0]), "tx_bps":u.network.map(|p|p[1]),
+    })
 }
 
 fn profile(args: &[OsString]) -> Result<i32> {

@@ -14,8 +14,9 @@ def read(path):
 
 
 def processes():
+    observer = str(os.getpid())
     for pid in os.listdir("/proc"):
-        if not pid.isdigit():
+        if pid == observer or not pid.isdigit():
             continue
         path = "/proc/" + pid
         try:
