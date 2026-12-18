@@ -82,7 +82,7 @@ static void network(Machine *m) {
     }
 }
 
-bool raster_machine(Machine *m) {
+bool raster_machine(Machine *m, bool summary) {
     @autoreleasepool {
         host_t host = mach_host_self();
         host_cpu_load_info_data_t cpu;
@@ -101,6 +101,7 @@ bool raster_machine(Machine *m) {
         // File-backed cache and purgeable pages can be reclaimed.
         m->used = ((uint64_t)vm.internal_page_count + vm.wire_count + vm.compressor_page_count - vm.purgeable_count) * vm_kernel_page_size;
         m->cores = (int32_t)NSProcessInfo.processInfo.activeProcessorCount;
+        if (summary) return true;
         size_t len = sizeof(m->chip);
         sysctlbyname("machdep.cpu.brand_string", m->chip, &len, NULL, 0);
         len = sizeof(m->pressure);
@@ -152,6 +153,11 @@ static NSWindow *dashboard(void) {
     static __weak NSWindow *window;
     if (!window) window = NSApp.mainWindow ?: NSApp.windows.firstObject;
     return window;
+}
+
+bool raster_menu_only(void) {
+    NSWindow *window = dashboard();
+    return NSApp.hidden || window.miniaturized || (window && !window.visible);
 }
 
 static BOOL managedInstall, updateQueued, checkingUpdate, showUpdateResult;
@@ -267,6 +273,7 @@ void raster_updates_init(bool managed) {
 }
 + (void)showDashboard:(id)sender {
     [NSApp unhide:sender];
+    if (dashboard().miniaturized) [dashboard() deminiaturize:sender];
     if (@available(macOS 14, *)) [NSApp activate];
     else [NSApp activateIgnoringOtherApps:YES];
     [dashboard() makeKeyAndOrderFront:sender];
@@ -315,7 +322,7 @@ static NSDictionary *deviceSettings(id value) {
     return value;
 }
 
-int raster_device_menu(char *target, size_t capacity, bool add, int *terminal) {
+int raster_device_menu(char *target, size_t capacity, bool add, int *terminal, bool *forget) {
     @autoreleasepool {
         NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
         NSMutableDictionary *devices = [[defaults dictionaryForKey:@"SSHDevices"] mutableCopy] ?: [NSMutableDictionary dictionary];
@@ -351,6 +358,7 @@ int raster_device_menu(char *target, size_t capacity, bool add, int *terminal) {
             if (choice.tag == -1) return -1;
             if (choice.tag == 0) return 0;
             if (choice.tag == -4) {
+                *forget = true;
                 [devices removeObjectForKey:current];
                 [defaults setObject:devices forKey:@"SSHDevices"];
                 return 0;
@@ -395,7 +403,10 @@ int raster_device_menu(char *target, size_t capacity, bool add, int *terminal) {
                 if ([address lengthOfBytesUsingEncoding:NSUTF8StringEncoding] < capacity && raster_valid_target(address.UTF8String)) break;
                 alert.informativeText = @"Enter a host like ubuntu@devbox.local, a host with a port like user@192.168.1.5:2222, or an SSH alias.";
             }
-            if (edit) [devices removeObjectForKey:current];
+            if (edit) {
+                *forget = ![current isEqual:address] || [settings[@"os"] intValue] != os.selectedSegment + 1;
+                [devices removeObjectForKey:current];
+            }
             devices[address] = @{@"os": @(os.selectedSegment + 1), @"terminal": @(action.indexOfSelectedItem)};
             [defaults setObject:devices forKey:@"SSHDevices"];
         }
@@ -413,8 +424,23 @@ typedef struct {
     CATextLayer *number;
     NSData *samples;
     double tick;
+    BOOL rolling;
 } Plot;
 static Plot plots[4];
+
+// Hit-test the moving trace at its current position, before inspection freezes it.
+size_t raster_plot_slot(unsigned index, double fraction) {
+    Plot *plot = &plots[index];
+    NSInteger last = (NSInteger)(plot->samples.length / sizeof(float)) - 1;
+    if (last < 1) return 0;
+    CAAnimation *move = [plot->line animationForKey:@"path"];
+    if (!move) return lround(fraction * last);
+    double elapsed = CACurrentMediaTime() - move.beginTime;
+    double remaining = 1 - fmin(1, fmax(0, elapsed / move.duration));
+    double slot = plot->rolling ? fraction * last - remaining
+                               : fraction * last * (last - 1) / (last - 1 + remaining);
+    return lround(fmax(0, slot));
+}
 
 bool raster_reduce_motion(void) {
     return NSWorkspace.sharedWorkspace.accessibilityDisplayShouldReduceMotion;
@@ -522,7 +548,7 @@ void raster_plot(unsigned index, unsigned rgb, const float *samples, size_t n, d
     BOOL resize = !CGRectEqualToRect(frame, p->clip.frame) ||
                   p->line.contentsScale != view.window.backingScaleFactor;
     size_t count = p->samples.length / sizeof(float);
-    if (!resize && p->tick == tick && count == n) {
+    if (!resize && p->tick == tick && count == n && (!n || !memcmp(samples, p->samples.bytes, n * sizeof(float)))) {
         if (!live) {
             [p->line removeAnimationForKey:@"path"];
             [p->area removeAnimationForKey:@"path"];
@@ -571,6 +597,7 @@ void raster_plot(unsigned index, unsigned rgb, const float *samples, size_t n, d
     for (size_t i = n == count; advance && i < count; i++)
         if ((old[i] < 0) != (samples[i - (n == count)] < 0)) advance = NO;
 
+    p->rolling = n == count;
     for (int fill = 0; fill <= 1; fill++) {
         CAShapeLayer *shape = fill ? p->area : p->line;
         CGPathRef end = curve(samples, n, w / MAX(1, (NSInteger)n-1), h,
@@ -585,6 +612,7 @@ void raster_plot(unsigned index, unsigned rgb, const float *samples, size_t n, d
         move.fromValue = CFBridgingRelease(curve(old, count, w/(count-1), h, NO, YES, samples[n-1], fill));
         move.toValue = (__bridge id)shape.path;
         move.duration = 1.0;
+        move.beginTime = CACurrentMediaTime();
         move.timingFunction = [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionLinear];
         [shape addAnimation:move forKey:@"path"];
     }

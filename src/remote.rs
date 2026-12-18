@@ -62,6 +62,7 @@ unsafe extern "C" {
         capacity: usize,
         add: bool,
         terminal: *mut i32,
+        forget: *mut bool,
     ) -> i32;
     fn raster_terminal_prepare(argv: *const *const c_char, count: usize);
     fn raster_terminal_hide(disconnect: bool);
@@ -80,16 +81,24 @@ unsafe extern "C" fn raster_valid_target(target: *const c_char) -> bool {
         .is_some()
 }
 
-pub fn choose(current: Option<&Device>, add: bool) -> Option<Option<Device>> {
+pub fn choose(current: Option<&Device>, add: bool) -> Option<(Option<Device>, bool)> {
     let mut target = [0u8; 512];
     if let Some(d) = current {
         target[..d.target.len()].copy_from_slice(d.target.as_bytes());
     }
     let mut terminal = 0;
-    let choice =
-        unsafe { raster_device_menu(target.as_mut_ptr().cast(), target.len(), add, &mut terminal) };
+    let mut forget = false;
+    let choice = unsafe {
+        raster_device_menu(
+            target.as_mut_ptr().cast(),
+            target.len(),
+            add,
+            &mut terminal,
+            &mut forget,
+        )
+    };
     if choice == 0 {
-        return Some(None);
+        return Some((None, forget));
     }
     if !matches!(choice, 1 | 2) {
         return None;
@@ -108,10 +117,11 @@ pub fn choose(current: Option<&Device>, add: bool) -> Option<Option<Device>> {
         },
     };
     destination(&device.target)?;
-    Some(Some(device))
+    Some((Some(device), forget))
 }
 
 pub struct Session {
+    summary: bool,
     child: Child,
     output: BufReader<ChildStdout>,
     frame: Vec<u8>,
@@ -182,15 +192,22 @@ impl Device {
         true
     }
 
-    async fn connect(&self) -> Result<Session, Failure> {
+    async fn connect(&self, summary: bool) -> Result<Session, Failure> {
+        let powershell;
         let (command, source) = if self.windows {
             // PowerShell's stdin parser needs a blank line after the script block.
+            powershell = format!("$summary = ${summary}\n{}\n", include_str!("windows.ps1"));
             (
                 "powershell.exe -NoLogo -NoProfile -NonInteractive -Command -",
-                concat!(include_str!("windows.ps1"), "\n"),
+                powershell.as_str(),
             )
         } else {
-            ("python3 -u -", include_str!("linux.py"))
+            let command = if summary {
+                "python3 -u - --summary"
+            } else {
+                "python3 -u -"
+            };
+            (command, include_str!("linux.py"))
         };
         let mut child = self
             .ssh(false)
@@ -204,6 +221,7 @@ impl Device {
             .map_err(|_| Stop("Cannot start SSH"))?;
         let output = BufReader::new(child.stdout.take().unwrap());
         let mut session = Session {
+            summary,
             child,
             output,
             frame: Vec::new(),
@@ -220,12 +238,13 @@ impl Device {
     pub async fn sample(
         &self,
         session: Option<Session>,
+        summary: bool,
     ) -> Result<(Option<Session>, Sample), Failure> {
         future::or(
             async {
-                let mut stream = match session {
+                let mut stream = match session.filter(|s| s.summary == summary) {
                     Some(stream) => stream,
-                    None => self.connect().await?,
+                    None => self.connect(summary).await?,
                 };
                 let reading = stream.read().await?;
                 Ok((Some(stream), reading))

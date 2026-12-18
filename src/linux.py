@@ -1,5 +1,6 @@
 import json
 import os
+import sys
 import time
 
 TICKS = os.sysconf("SC_CLK_TCK")
@@ -72,7 +73,7 @@ def network_totals():
     return [sum(column) for column in zip(*(hardware or data))] if data else None
 
 
-def sample():
+def sample(summary=False):
     uptime = float(read("/proc/uptime").split()[0])
     # Guest ticks are already included in user/nice. Count I/O wait as idle.
     with open("/proc/stat") as f:
@@ -89,15 +90,17 @@ def sample():
         uptime=uptime, cores=os.cpu_count(), ram=mem["MemTotal:"],
         used=mem["MemTotal:"] - mem["MemAvailable:"], swap=swap, free=free,
         cpu=[sum(ticks) - idle, idle], disk=disk_totals(),
-        network=network_totals(), processes=list(processes()),
+        network=network_totals(), processes=[] if summary else list(processes()),
     )
 
 
 if __name__ == "__main__":
+    summary = "--summary" in sys.argv[1:]
+    interval = 3 if summary else 1
     try:
         while True:
             started = time.monotonic()
-            print(json.dumps(sample(), separators=(",", ":")), flush=True)
-            time.sleep(max(0, 1 - (time.monotonic() - started)))
+            print(json.dumps(sample(summary), separators=(",", ":")), flush=True)
+            time.sleep(max(0, interval - (time.monotonic() - started)))
     except BrokenPipeError:
         pass

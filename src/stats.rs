@@ -23,7 +23,7 @@ pub struct Machine {
 }
 
 unsafe extern "C" {
-    fn raster_machine(machine: *mut Machine) -> bool;
+    fn raster_machine(machine: *mut Machine, summary: bool) -> bool;
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -111,6 +111,7 @@ impl Group {
 
 pub struct Report {
     pub timestamp: libc::time_t,
+    pub previous_tick: Option<f64>,
     pub machine: Machine,
     pub system: Usage,
     pub groups: Vec<Group>,
@@ -416,14 +417,18 @@ fn owner<'a>(p: &'a Counters, all: &'a HashMap<i32, Counters>) -> &'a str {
 }
 
 impl Sample {
-    pub fn collect(previous: Option<&Self>) -> Result<Self, &'static str> {
+    pub fn collect(previous: Option<&Self>, summary: bool) -> Result<Self, &'static str> {
         let mut machine: Machine = unsafe { mem::zeroed() };
-        if !unsafe { raster_machine(&mut machine) } || machine.cores < 1 {
+        if !unsafe { raster_machine(&mut machine, summary) } || machine.cores < 1 {
             return Err("Cannot read hardware counters");
         }
         let timestamp = unsafe { libc::time(std::ptr::null_mut()) };
-        let mut processes = processes(previous, machine.seconds_per_tick)?;
-        let traffic = nettop();
+        let mut processes = if summary {
+            HashMap::new()
+        } else {
+            processes(previous, machine.seconds_per_tick)?
+        };
+        let traffic = if summary { None } else { nettop() };
         if let Some(values) = &traffic {
             for (pid, p) in &mut processes {
                 p.network = Some(values.get(pid).copied().unwrap_or_default());
@@ -598,6 +603,7 @@ impl Sample {
         }
         Report {
             timestamp: self.timestamp,
+            previous_tick: prev.map(|s| s.machine.uptime()),
             machine: m,
             system,
             groups: groups.into_values().collect(),
@@ -784,6 +790,17 @@ mod tests {
     }
 
     #[test]
+    fn menu_only_reads_mac_totals_without_application_data() {
+        let first = Sample::collect(None, true).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(60));
+        let second = Sample::collect(Some(&first), true).unwrap();
+        let report = second.report(Some(&first));
+        assert!(report.system.cpu.is_some());
+        assert!(report.system.memory > 0 && report.machine.ram >= report.system.memory);
+        assert!(report.groups.is_empty() && !report.network_ok);
+    }
+
+    #[test]
     fn real_mac_intervals() {
         let cpu_clock = || {
             let mut time = unsafe { mem::zeroed() };
@@ -803,14 +820,14 @@ mod tests {
                 + secs(children.ru_stime)
         };
         let pid = std::process::id() as i32;
-        let first = Sample::collect(None).unwrap();
+        let first = Sample::collect(None, false).unwrap();
         let started = cpu_clock();
         let memory = vec![0xabu8; 16 * 1024 * 1024];
         let now = Instant::now();
         while now.elapsed().as_millis() < 350 {
             std::hint::spin_loop();
         }
-        let second = Sample::collect(Some(&first)).unwrap();
+        let second = Sample::collect(Some(&first), false).unwrap();
         let elapsed = cpu_clock() - started;
         let report = second.report(Some(&first));
         std::hint::black_box(&memory);

@@ -3,6 +3,7 @@
     $out = [IO.StreamWriter]::new([Console]::OpenStandardOutput(), [Text.UTF8Encoding]::new($false))
     $out.AutoFlush = $true
     $drive = [IO.DriveInfo]::new("$env:SystemDrive\")
+    $interval = if ($summary) { 3000 } else { 1000 }
     $clock = [Diagnostics.Stopwatch]::StartNew()
     while ($true) {
         $start = $clock.ElapsedMilliseconds
@@ -24,8 +25,10 @@
             }
             $rx, $tx
         } catch { $null }
-        $processes = Get-CimInstance Win32_Process -Property ProcessId, Name, CreationDate, UserModeTime,
-            KernelModeTime, WorkingSetSize, SessionId
+        $processes = if (!$summary) {
+            Get-CimInstance Win32_Process -Property ProcessId, Name, CreationDate, UserModeTime,
+                KernelModeTime, WorkingSetSize, SessionId
+        }
         $frame = @{
             uptime = ([DateTime]::UtcNow - $os.LastBootUpTime.ToUniversalTime()).TotalSeconds
             cores = [Environment]::ProcessorCount
@@ -45,7 +48,7 @@
             })
         }
         $out.WriteLine((ConvertTo-Json -InputObject $frame -Compress -Depth 4))
-        $delay = 1000 - ($clock.ElapsedMilliseconds - $start)
+        $delay = $interval - ($clock.ElapsedMilliseconds - $start)
         if ($delay -gt 0) { Start-Sleep -Milliseconds $delay }
     }
 }
