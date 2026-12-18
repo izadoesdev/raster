@@ -146,6 +146,17 @@ fn project(pid: i32, cache: &mut HashMap<String, Option<Arc<str>>>) -> Option<Ar
         .clone()
 }
 
+fn add_project(groups: &mut HashMap<Arc<str>, Group>, root: Arc<str>, member: Process) {
+    let group = groups.entry(root).or_insert_with_key(|root| Group {
+        key: root.clone(),
+        app: false,
+        usage: Usage::default(),
+        members: Vec::with_capacity(1),
+    });
+    group.usage.add(member.usage);
+    group.members.push(member);
+}
+
 impl Group {
     pub fn name(&self) -> &str {
         app_name(&self.key)
@@ -180,10 +191,10 @@ struct Counters {
 }
 
 pub struct Sample {
-    timestamp: libc::time_t,
+    pub timestamp: libc::time_t,
     machine: Machine,
     processes: HashMap<i32, Counters>,
-    network_ok: bool,
+    pub network_ok: bool,
 }
 
 fn rate(now: Pair, old: Pair, dt: f64) -> Option<Pair> {
@@ -487,6 +498,38 @@ impl Sample {
         Ok(sample)
     }
 
+    // A project snapshot needs working directories and footprints, not launch paths.
+    // Fall back to the full scan if a project member needs ps for its RSS.
+    pub fn project_memory() -> Option<Report> {
+        let mut report = Self::system(true).ok()?.report(None);
+        let mut projects = HashMap::new();
+        let mut groups = HashMap::new();
+        for pid in process_ids()? {
+            if pid <= 0 || pid == std::process::id() as i32 {
+                continue;
+            }
+            let Some(root) = project(pid, &mut projects) else {
+                continue;
+            };
+            let usage = Usage {
+                memory: rusage(pid)?.ri_phys_footprint,
+                ..Usage::default()
+            };
+            add_project(
+                &mut groups,
+                root.clone(),
+                Process {
+                    pid,
+                    path: root,
+                    usage,
+                },
+            );
+            report.count += 1;
+        }
+        report.groups.extend(groups.into_values());
+        Some(report)
+    }
+
     pub fn cli_top(
         previous: Option<&Self>,
         rows_only: bool,
@@ -688,12 +731,8 @@ impl Sample {
                     let Some(root) = project(pid, &mut projects) else {
                         continue;
                     };
-                    by_project.entry(root).or_insert_with_key(|root| Group {
-                        key: root.clone(),
-                        app: false,
-                        usage: Usage::default(),
-                        members: Vec::with_capacity(1),
-                    })
+                    add_project(&mut by_project, root, member);
+                    continue;
                 }
                 GroupBy::App => {
                     let mut key = owner(p, &self.processes);

@@ -24,8 +24,14 @@ Healthy readings are kept. Any failure sets exit status 1.
 
 One result by default. --count N returns N results. --watch runs until stopped.
 Prefer --count for agents. Readings that need no rates start immediately.
-CPU and I/O rates require two samples. Local readings repeat every second.
-Remote status takes ~3 seconds per reading, remote top ~1 second.
+Single status, app and process queries reuse a matching dashboard sample
+from the current or previous Unix second. This includes --count 1. Add
+--fresh to measure after launch. Missing or stale data triggers a live read.
+Projects, --all, --peak, --delta and streams always sample live.
+
+CPU and I/O need two samples. Live Mac and Linux snapshots start ~400 ms
+apart. Streams repeat every second except remote status (~3 seconds).
+Windows snapshots use the remote stream interval.
 
 ## Top options
 
@@ -72,8 +78,8 @@ so omit --count and --watch.
     raster top --device linux:devbox --sort cpu --delta 5 --json
     raster top --sort memory --delta 10 --above 128MiB --watch --json
     raster status --count 60 --json > history.jsonl
-    raster status --fields memory_bytes,swap_bytes > before.json
-    raster status --fields memory_bytes,swap_bytes | raster diff --json before.json -
+    raster status --fresh --fields memory_bytes,swap_bytes > before.json
+    raster status --fresh --fields memory_bytes,swap_bytes | raster diff --json before.json -
     raster run --max-memory 2GB --json -- bun test
 
 ## JSON fields

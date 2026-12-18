@@ -482,8 +482,8 @@ impl Raster {
                         cx.notify();
                         return;
                     }
-                    if forget && let Some(archive) = &v.archive {
-                        archive.forget(current.as_ref());
+                    if let Some(archive) = &v.archive {
+                        archive.clear(current.as_ref().filter(|_| forget));
                     }
                     v.history
                         .switch(current.as_ref(), v.device.as_ref(), forget);
@@ -531,7 +531,7 @@ impl Raster {
 
     fn sample(device: Option<remote::Device>, cx: &mut Context<Self>) -> Task<()> {
         cx.spawn(async move |view, cx| {
-            let mut previous = None;
+            let mut previous: Option<Arc<Sample>> = None;
             let mut session = None;
             let mut deadline = Instant::now();
             let mut retry = 2;
@@ -563,29 +563,43 @@ impl Raster {
                     .then(|| cx.background_executor().timer(deadline - now));
                 let host = device.clone();
                 let connection = session.take();
+                let baseline = previous.take();
                 let result = cx
                     .background_executor()
                     .spawn(async move {
                         let (connection, current) = match host {
-                            Some(host) => host.sample(connection, summary).await?,
+                            Some(host) => {
+                                host.sample(connection, summary, remote::Sampling::Stream)
+                                    .await?
+                            }
                             None => (
                                 None,
-                                Sample::collect(previous.as_ref(), summary)
+                                Sample::collect(baseline.as_deref(), summary)
                                     .map_err(remote::Failure::Retry)?,
                             ),
                         };
-                        let report = current.report(previous.as_ref());
-                        Ok((connection, current, report))
+                        let report = current.report(baseline.as_deref());
+                        Ok((connection, Arc::new(current), baseline, report))
                     })
                     .await;
                 let stopped = matches!(result, Err(remote::Failure::Stop(_)));
-                previous = None;
                 if view
                     .update(cx, |v, cx| {
                         match result {
-                            Ok((connection, sample, report)) => {
+                            Ok((connection, sample, baseline, report)) => {
                                 session = connection;
                                 retry = 2;
+                                if report.system.cpu.is_some()
+                                    && let (Some(archive), Some(old)) = (&v.archive, baseline)
+                                {
+                                    archive.record(
+                                        v.device.as_ref(),
+                                        &report,
+                                        old,
+                                        sample.clone(),
+                                        summary,
+                                    );
+                                }
                                 previous = Some(sample);
                                 if summary {
                                     v.error = None;
@@ -596,11 +610,6 @@ impl Raster {
                                     return;
                                 }
                                 v.refreshing = false;
-                                if report.system.cpu.is_some()
-                                    && let Some(archive) = &v.archive
-                                {
-                                    archive.record(v.device.as_ref(), &report);
-                                }
                                 v.history.record(report);
                                 let recovered = v.error.take().is_some();
                                 v.menu_status(None);
@@ -613,6 +622,9 @@ impl Raster {
                             Err(remote::Failure::Stop(reason) | remote::Failure::Retry(reason)) => {
                                 if stopped {
                                     v.sampling = None;
+                                }
+                                if let Some(archive) = &v.archive {
+                                    archive.clear(None);
                                 }
                                 v.error = Some(reason);
                                 v.menu_status(None);
@@ -885,6 +897,9 @@ impl Raster {
             self.start_sampling(cx);
         } else if !inspecting {
             self.sampling = None;
+            if let Some(archive) = &self.archive {
+                archive.clear(None);
+            }
             self.error = None;
             self.menu_status(None);
         }

@@ -3,7 +3,7 @@ pub(crate) mod history;
 
 use crate::{
     Column, METRICS, Pressure, Report, Sample, Usage,
-    remote::{Device, Failure},
+    remote::{Device, Failure, Sampling},
     stats::{Group, GroupBy},
 };
 use serde_json::{Value, json};
@@ -94,13 +94,31 @@ fn execute(args: &[OsString]) -> Result<i32> {
             writeln!(out, "{}", json!({"devices": rows}))?;
         }
     } else if matches!(cmd, "status" | "top") {
-        let args = rest
+        let mut args = rest
             .iter()
             .map(|s| s.to_str().ok_or("Invalid option encoding"))
             .collect::<std::result::Result<Vec<_>, _>>()?;
-        let query = Query::parse(cmd == "top", &args)?;
+        // The desktop validates the same arguments. On a hit, skip a second
+        // parse and loading the saved devices from macOS preferences.
+        if !args.contains(&"--since") && !args.contains(&"--fresh") {
+            args.insert(0, cmd);
+            if let Ok(data) = history::request(&args) {
+                out.write_all(&data)?;
+                return Ok(0);
+            }
+            args.remove(0);
+        }
+        let mut query = Query::parse(cmd == "top", &args)?;
+        if query.project_path() {
+            // Resolve relative paths in the caller, never in the dashboard.
+            let directory = Path::new(&query.search).canonicalize()?;
+            query.search = crate::stats::project_root(&directory)
+                .and_then(Path::to_str)
+                .ok_or("No Git project found at this path")?
+                .to_owned();
+        }
         if query.since > 0 {
-            history::request(&args, &mut out)?;
+            out.write_all(&history::request(&args)?)?;
         } else if query.all {
             return query.overview(Device::saved(), &mut out);
         } else {
@@ -119,6 +137,7 @@ struct Query<'a> {
     json: bool,
     device: Option<Device>,
     all: bool,
+    fresh: bool,
     since: usize,
     count: Option<usize>,
     by: GroupBy,
@@ -245,6 +264,7 @@ impl<'a> Query<'a> {
             json: false,
             device: None,
             all: false,
+            fresh: false,
             since: 0,
             count: Some(1),
             by: GroupBy::App,
@@ -276,6 +296,7 @@ impl<'a> Query<'a> {
                 }
                 "--device" => device = Some(value()?),
                 "--all" if !top => q.all = true,
+                "--fresh" => q.fresh = true,
                 "--since" if top => q.since = history::seconds(value()?)?,
                 "--watch" => q.count = None,
                 "--count" => q.count = Some(positive(value()?, flag)?),
@@ -329,8 +350,8 @@ impl<'a> Query<'a> {
                 q.by = GroupBy::Project;
             }
         }
-        if q.since > 0 && (q.by != GroupBy::App || stream || q.delta > 0 || q.peak > 0) {
-            return Err("--since returns one app peak report. Omit pid, path, --peak, --delta, --count and --watch".into());
+        if q.since > 0 && (q.by != GroupBy::App || stream || q.delta > 0 || q.peak > 0 || q.fresh) {
+            return Err("--since returns one app peak report. Omit pid, path, --fresh, --peak, --delta, --count and --watch".into());
         }
         if top && !args.contains(&"--sort") {
             let mut metrics = q.fields.iter().filter_map(|key| metric(key));
@@ -354,16 +375,7 @@ impl<'a> Query<'a> {
             }
         }
         q.above = above.map(|v| threshold(v, q.sort)).transpose()?;
-        if q.by == GroupBy::Project
-            && q.exact
-            && (q.search.contains('/') || matches!(q.search.as_str(), "." | ".."))
-        {
-            let directory = Path::new(&q.search).canonicalize()?;
-            q.search = crate::stats::project_root(&directory)
-                .and_then(Path::to_str)
-                .ok_or("No Git project found at this path")?
-                .to_owned();
-        } else {
+        if !q.project_path() {
             q.search = q.search.to_lowercase();
         }
         if let Some(name) = device {
@@ -379,6 +391,31 @@ impl<'a> Query<'a> {
             q.device = Some(d);
         }
         Ok(q)
+    }
+
+    fn project_path(&self) -> bool {
+        self.by == GroupBy::Project
+            && self.exact
+            && (self.search.contains('/') || matches!(self.search.as_str(), "." | ".."))
+    }
+
+    fn snapshot(&self) -> bool {
+        self.count == Some(1) && self.peak == 0 && self.delta == 0 && self.since == 0
+    }
+
+    fn reusable(&self) -> bool {
+        self.snapshot() && !self.fresh && !self.all && self.by != GroupBy::Project
+    }
+
+    fn summary_only(&self) -> bool {
+        !self.top
+            && !self.fields.is_empty()
+            && self.fields.iter().all(|f| {
+                matches!(
+                    *f,
+                    "cpu_pct" | "memory_bytes" | "memory_total_bytes" | "cores"
+                )
+            })
     }
 
     fn needs(&self, column: Column) -> bool {
@@ -436,6 +473,19 @@ impl<'a> Query<'a> {
     async fn sample(&self, out: &mut dyn Write) -> Result<()> {
         let network = self.needs(Column::Network);
         let rates = network || self.needs(Column::Disk) || self.needs(Column::Cpu);
+        let mode = if !self.snapshot() {
+            Sampling::Stream
+        } else if rates {
+            Sampling::Rates
+        } else {
+            Sampling::Once
+        };
+        if mode == Sampling::Once
+            && self.by == GroupBy::Project
+            && let Some(report) = Sample::project_memory()
+        {
+            return self.write(&report, None, &[], out);
+        }
         let samples_needed = if rates { 2 } else { 1 };
         let mut session = None;
         let mut previous = None;
@@ -450,13 +500,12 @@ impl<'a> Query<'a> {
                 return Ok(());
             }
             let current = if let Some(device) = &self.device {
-                let (next, sample) =
-                    device
-                        .sample(session.take(), !self.top)
-                        .await
-                        .map_err(|e| match e {
-                            Failure::Retry(s) | Failure::Stop(s) => s,
-                        })?;
+                let (next, sample) = device
+                    .sample(session.take(), !self.top, mode)
+                    .await
+                    .map_err(|e| match e {
+                        Failure::Retry(s) | Failure::Stop(s) => s,
+                    })?;
                 session = next;
                 sample
             } else {
@@ -472,7 +521,7 @@ impl<'a> Query<'a> {
                 if self.top && remaining <= samples_needed {
                     Sample::cli_top(previous.as_ref(), !self.fields.is_empty(), network)?
                 } else {
-                    Sample::system(self.top)?
+                    Sample::system(self.top || self.summary_only())?
                 }
             };
             if previous

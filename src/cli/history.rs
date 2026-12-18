@@ -1,4 +1,4 @@
-use super::{Device, Query, Report, Result, Row, Totals, positive, rank};
+use super::{Column, Device, Query, Report, Result, Row, Sample, Totals, positive, rank};
 use std::{
     collections::{HashMap, VecDeque},
     fs::{self, File},
@@ -144,8 +144,23 @@ fn host(device: Option<&Device>) -> Host {
     device.map(|d| (d.target.clone(), d.windows))
 }
 
+// Share the dashboard's two samples for rates. Only app totals enter the five-minute log.
+#[derive(Clone)]
+struct Reading {
+    host: Host,
+    previous: Arc<Sample>,
+    current: Arc<Sample>,
+    summary: bool,
+}
+
+#[derive(Default)]
+struct Store {
+    logs: HashMap<Host, Log>,
+    reading: Option<Reading>,
+}
+
 #[derive(Clone, Default)]
-pub(crate) struct Archive(Arc<Mutex<HashMap<Host, Log>>>);
+pub(crate) struct Archive(Arc<Mutex<Store>>);
 
 impl Archive {
     pub(crate) fn start() -> Result<Self> {
@@ -187,18 +202,62 @@ impl Archive {
         Ok(archive)
     }
 
-    pub(crate) fn record(&self, device: Option<&Device>, report: &Report) {
-        let mut logs = self.0.lock().unwrap();
-        logs.retain(|_, l| {
-            l.latest
-                .as_ref()
-                .is_some_and(|r| r.timestamp >= report.timestamp - SECONDS)
+    pub(crate) fn record(
+        &self,
+        device: Option<&Device>,
+        report: &Report,
+        previous: Arc<Sample>,
+        current: Arc<Sample>,
+        summary: bool,
+    ) {
+        let mut store = self.0.lock().unwrap();
+        store.reading = Some(Reading {
+            host: host(device),
+            previous,
+            current,
+            summary,
         });
-        logs.entry(host(device)).or_default().record(report);
+        if !summary {
+            store.logs.retain(|_, l| {
+                l.latest
+                    .as_ref()
+                    .is_some_and(|r| r.timestamp >= report.timestamp - SECONDS)
+            });
+            store.logs.entry(host(device)).or_default().record(report);
+        }
     }
 
-    pub(crate) fn forget(&self, device: Option<&Device>) {
-        self.0.lock().unwrap().remove(&host(device));
+    pub(crate) fn clear(&self, forget: Option<&Device>) {
+        let mut store = self.0.lock().unwrap();
+        store.reading = None;
+        if let Some(d) = forget {
+            store.logs.remove(&host(Some(d)));
+        }
+    }
+
+    fn snapshot(&self, q: &Query, now: i64, out: &mut Vec<u8>) -> Result<()> {
+        let reading = self
+            .0
+            .lock()
+            .unwrap()
+            .reading
+            .clone()
+            .filter(|r| {
+                q.reusable()
+                    && r.host == host(q.device.as_ref())
+                    && (!r.summary || q.summary_only())
+                    && (now - 1..=now).contains(&r.current.timestamp)
+            })
+            .ok_or("No matching dashboard sample")?;
+        if q.top
+            && q.device.is_none()
+            && q.needs(Column::Network)
+            && !(reading.previous.network_ok && reading.current.network_ok)
+        {
+            return Err("Missing process network counters".into());
+        }
+        let report = reading.current.report_by(Some(&reading.previous), q.by);
+        q.write(&report, None, &[], out)
     }
 
     fn reply(&self, stream: &mut UnixStream) -> Result<Vec<u8>> {
@@ -209,18 +268,24 @@ impl Archive {
         }
         let args: Vec<String> = serde_json::from_slice(&buf)?;
         let args: Vec<_> = args.iter().map(String::as_str).collect();
-        if !args.contains(&"--since") {
-            return Err("Only --since requests are supported".into());
-        }
-        let q = Query::parse(true, &args)?;
         let mut out = vec![b'0'];
         let now = unsafe { libc::time(std::ptr::null_mut()) };
-        self.0
-            .lock()
-            .unwrap()
-            .get(&host(q.device.as_ref()))
-            .ok_or(NO_DATA)?
-            .answer(q, now, &mut out)?;
+        if let [cmd @ ("status" | "top"), flags @ ..] = args.as_slice() {
+            let q = Query::parse(*cmd == "top", flags)?;
+            self.snapshot(&q, now, &mut out)?;
+        } else {
+            let q = Query::parse(true, &args)?;
+            if q.since == 0 {
+                return Err("Expected --since".into());
+            }
+            self.0
+                .lock()
+                .unwrap()
+                .logs
+                .get(&host(q.device.as_ref()))
+                .ok_or(NO_DATA)?
+                .answer(q, now, &mut out)?;
+        }
         Ok(out)
     }
 }
@@ -255,20 +320,27 @@ fn check_peer(stream: &UnixStream) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn request(args: &[&str], out: &mut impl Write) -> Result<()> {
+pub(super) fn request(args: &[&str]) -> Result<Vec<u8>> {
     let mut stream = UnixStream::connect(path()?)
         .map_err(|_| "Open a CLI-enabled Raster desktop build to read history")?;
     check_peer(&stream)?;
+    if !args.contains(&"--since") {
+        let timeout = Some(Duration::from_millis(30));
+        stream.set_read_timeout(timeout)?;
+        stream.set_write_timeout(timeout)?;
+    }
     stream.write_all(&serde_json::to_vec(args)?)?;
     stream.shutdown(Shutdown::Write)?;
     let mut data = Vec::new();
     stream.read_to_end(&mut data)?;
     match data.split_first() {
-        Some((b'0', body)) if body.ends_with(b"\n") => out.write_all(body)?,
-        Some((b'1', error)) => return Err(String::from_utf8_lossy(error).into_owned().into()),
-        _ => return Err("Incomplete history response".into()),
+        Some((b'0', body)) if body.ends_with(b"\n") => {
+            data.remove(0);
+            Ok(data)
+        }
+        Some((b'1', error)) => Err(String::from_utf8_lossy(error).into_owned().into()),
+        _ => Err("Incomplete history response".into()),
     }
-    Ok(())
 }
 
 #[test]
@@ -315,4 +387,84 @@ fn peaks_expire_and_never_bridge_an_unobserved_interval() {
     assert!(query(&log, 400, "1m").is_err());
     record(1, 0, &mut log);
     assert_eq!(query(&log, 1, "1m").unwrap()["peak_samples"], 1);
+}
+
+#[test]
+fn snapshots_only_reuse_compatible_readings_from_the_same_device() {
+    use serde_json::{Value, json};
+    let archive = Archive::default();
+    let dev = Device::monitor("linux:example").unwrap();
+    let sample = |t: i64| {
+        let frame = json!({"cpu":[t,t], "cores":2,"uptime":t,"ram":8192,"used":4096,
+            "processes":[[1,"worker",1,t,300,null,true],[2,"worker",1,0,500,null,true]]});
+        let mut s = Sample::remote(frame.to_string().as_bytes()).unwrap();
+        s.timestamp = t;
+        Arc::new(s)
+    };
+    let (old, new) = (sample(10), sample(11));
+    let report = new.report(Some(&old));
+    let record = |summary| archive.record(Some(&dev), &report, old.clone(), new.clone(), summary);
+    let query = |top, now, args: &[&str]| -> Result<Value> {
+        let mut out = Vec::new();
+        archive.snapshot(&Query::parse(top, args)?, now, &mut out)?;
+        Ok(serde_json::from_slice(&out)?)
+    };
+    let apps = &[
+        "--device",
+        "linux:example",
+        "--fields",
+        "memory_bytes,processes",
+    ];
+    let system = &["--device", "linux:example", "--fields", "cpu_pct"];
+    record(false);
+    assert_eq!(
+        query(true, 12, apps).unwrap()["rows"],
+        json!([{"memory_bytes":800,"processes":2}])
+    );
+    let pids = query(
+        true,
+        11,
+        &["--device", "linux:example", "--fields", "pid,cpu_pct"],
+    )
+    .unwrap();
+    assert_eq!(pids["rows"][0]["pid"], 1);
+    assert_eq!(pids["rows"][0]["cpu_pct"], 50.);
+    for t in [10, 13] {
+        assert!(query(true, t, apps).is_err());
+    }
+    for args in [
+        &["--json"][..],
+        &["--device", "windows:example"],
+        &["--device", "linux:other"],
+        &["--device", "linux:example", "--fresh"],
+        &["--device", "linux:example", "--count", "2"],
+        &["--device", "linux:example", "--peak", "1"],
+        &["--device", "linux:example", "--delta", "1"],
+    ] {
+        assert!(query(true, 11, args).is_err());
+    }
+    record(true);
+    assert!(query(true, 11, apps).is_err());
+    assert!(
+        query(
+            false,
+            11,
+            &["--device", "linux:example", "--fields", "disk_free_bytes"]
+        )
+        .is_err()
+    );
+    assert_eq!(query(false, 11, system).unwrap()["system"]["cpu_pct"], 50.);
+    archive.clear(None);
+    assert!(query(false, 11, system).is_err());
+    archive.record(None, &report, old.clone(), new.clone(), false);
+    assert!(query(true, 11, &["--fields", "name,rx_bps"]).is_err());
+    assert!(
+        query(
+            true,
+            11,
+            &["--fields", "path,memory_bytes", "--name", "./absent"]
+        )
+        .is_err()
+    );
+    assert!(query(true, 11, &["--fields", "name,memory_bytes"]).is_ok());
 }

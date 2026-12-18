@@ -97,11 +97,16 @@ def sample(summary=False):
 
 if __name__ == "__main__":
     summary = "--summary" in sys.argv[1:]
-    interval = 3 if summary else 1
+    remaining = 1 if "--once" in sys.argv else 2 if "--rates" in sys.argv else None
+    interval = 0.4 if remaining else 3 if summary else 1
     try:
         while True:
             started = time.monotonic()
             print(json.dumps(sample(summary), separators=(",", ":")), flush=True)
+            if remaining is not None:
+                remaining -= 1
+                if not remaining:
+                    break
             time.sleep(max(0, interval - (time.monotonic() - started)))
     except BrokenPipeError:
         pass

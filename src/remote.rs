@@ -25,6 +25,13 @@ pub enum OnSwitch {
     Tmux,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Sampling {
+    Stream,
+    Once,
+    Rates,
+}
+
 // Parse a destination, never a command line. Let OpenSSH resolve aliases and keys.
 fn destination(input: &str) -> Option<(&str, Option<u16>)> {
     let (address, port) = match input.rsplit_once(':') {
@@ -181,14 +188,12 @@ impl Device {
         devices
     }
 
-    fn ssh(&self, interactive: bool) -> Option<Command> {
+    fn ssh(&self, interactive: bool, reuse: bool) -> Option<Command> {
         let (address, port) = destination(&self.target)?;
         let mut ssh = Command::new("/usr/bin/ssh");
         ssh.args([
             if interactive { "-t" } else { "-T" },
             "-x",
-            "-S",
-            "none",
             "-oBatchMode=yes",
             "-oLogLevel=ERROR",
             "-oStrictHostKeyChecking=yes",
@@ -198,6 +203,12 @@ impl Device {
             "-oConnectTimeout=6",
             "-oConnectionAttempts=1",
         ]);
+        if reuse {
+            // Attach to the configured ControlPath if available, never start a master.
+            ssh.args(["-oControlMaster=no", "-oControlPersist=no"]);
+        } else {
+            ssh.args(["-S", "none"]);
+        }
         if interactive {
             ssh.args(["-oServerAliveInterval=15", "-oServerAliveCountMax=2"]);
         }
@@ -213,7 +224,7 @@ impl Device {
     }
 
     fn terminal_command(&self) -> Option<Command> {
-        let mut ssh = self.ssh(true)?;
+        let mut ssh = self.ssh(true, false)?;
         if self.tmux() {
             ssh.arg(concat!(
                 "command -v tmux >/dev/null || { ",
@@ -237,8 +248,9 @@ impl Device {
         true
     }
 
-    async fn connect(&self, summary: bool) -> Result<Session, Failure> {
+    async fn connect(&self, summary: bool, mode: Sampling) -> Result<Session, Failure> {
         let powershell;
+        let mut python = String::from("python3 -u -");
         let (command, source) = if self.windows {
             // PowerShell's stdin parser needs a blank line after the script block.
             powershell = format!("$summary = ${summary}\n{}\n", include_str!("windows.ps1"));
@@ -247,15 +259,18 @@ impl Device {
                 powershell.as_str(),
             )
         } else {
-            let command = if summary {
-                "python3 -u - --summary"
-            } else {
-                "python3 -u -"
-            };
-            (command, include_str!("linux.py"))
+            if summary {
+                python.push_str(" --summary");
+            }
+            python.push_str(match mode {
+                Sampling::Stream => "",
+                Sampling::Once => " --once",
+                Sampling::Rates => " --rates",
+            });
+            (python.as_str(), include_str!("linux.py"))
         };
         let mut child = self
-            .ssh(false)
+            .ssh(false, !self.windows && mode != Sampling::Stream)
             .ok_or(Stop("Invalid SSH address"))?
             .arg(command)
             .stdin(Stdio::piped())
@@ -284,12 +299,13 @@ impl Device {
         &self,
         session: Option<Session>,
         summary: bool,
+        mode: Sampling,
     ) -> Result<(Option<Session>, Sample), Failure> {
         future::or(
             async {
                 let mut stream = match session.filter(|s| s.summary == summary) {
                     Some(stream) => stream,
-                    None => self.connect(summary).await?,
+                    None => self.connect(summary, mode).await?,
                 };
                 let reading = stream.read().await?;
                 Ok((Some(stream), reading))
@@ -366,6 +382,18 @@ mod tests {
         let ssh = device.terminal_command().unwrap();
         let args: Vec<_> = ssh.get_args().map(|s| s.to_str().unwrap()).collect();
         assert!(args.contains(&"-t"));
+        assert!(args.windows(2).any(|w| w == ["-S", "none"]));
+        let one = device.ssh(false, true).unwrap();
+        let opts: Vec<_> = one.get_args().map(|s| s.to_str().unwrap()).collect();
+        assert!(!opts.contains(&"-S"));
+        for flag in [
+            "-oStrictHostKeyChecking=yes",
+            "-oControlMaster=no",
+            "-oControlPersist=no",
+            "-oForwardAgent=no",
+        ] {
+            assert!(opts.contains(&flag));
+        }
         assert_eq!(
             &args[args.len() - 5..args.len() - 1],
             ["-p", "2222", "--", "dev@::1"]
@@ -375,7 +403,7 @@ mod tests {
                 .unwrap()
                 .ends_with("exec tmux new-session -A -s raster")
         );
-        let sampler = device.ssh(false).unwrap();
+        let sampler = device.ssh(false, false).unwrap();
         assert!(sampler.get_args().any(|s| s == "-T"));
         assert_eq!(sampler.get_args().last().unwrap(), "dev@::1");
         for windows in [false, true] {

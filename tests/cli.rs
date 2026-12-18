@@ -74,18 +74,25 @@ fn real_processes_are_counted_under_their_git_root() {
         .current_dir(&subdir)
         .spawn()
         .unwrap();
+    let mut sibling = Command::new("/bin/sleep")
+        .arg("15")
+        .current_dir(&root)
+        .spawn()
+        .unwrap();
     let result = query.output();
     let current = raster(&["top", "--fields", "path,processes", "--name", "."])
         .current_dir(&subdir)
         .output();
     let _ = worker.kill();
     worker.wait().unwrap();
+    let _ = sibling.kill();
+    sibling.wait().unwrap();
     fs::remove_dir_all(root).unwrap();
     assert_eq!(empty[0]["rows"].as_array().unwrap().len(), 0);
     let rows = frames(result.unwrap());
     let project = &rows[0]["rows"][0];
     assert_eq!(project["path"], path.to_str().unwrap());
-    assert_eq!(project["processes"], 1);
+    assert_eq!(project["processes"], 2);
     assert_eq!(
         frames(current.unwrap())[0]["rows"][0]["path"],
         project["path"]
@@ -195,6 +202,7 @@ fn invalid_requests_never_emit_partial_json_or_invoke_a_shell() {
         &["top", "--since", "2m", "--peak", "3"],
         &["top", "--since", "3s", "--fields", "pid"],
         &["top", "--since", "3s", "--watch"],
+        &["top", "--since", "3s", "--fresh"],
         &["top", "--all"],
         &["status", "--all", "--device", "linux:fake"],
         &["status", "--all", "--watch"],

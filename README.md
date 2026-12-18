@@ -31,6 +31,8 @@ Give coding agents the [Raster skill](skills/raster/SKILL.md) or the [CLI guide]
 
 Use `--fields` for small JSON responses. The two memory examples above need only one reading and skip collecting per-process network traffic. CPU and I/O rates still use two readings. Use `--json` alone for the full report.
 
+Single system, app and process queries automatically use the dashboard's latest reading for that device if its timestamp is in the current or previous second. This also works over SSH without another remote command. When the dashboard is hidden, only basic CPU, memory and core totals can be reused. Otherwise Raster samples live. Use `--fresh` right after starting a workload or when comparing two snapshots.
+
 `raster status --all --fields cpu_pct,memory_bytes` contacts this Mac and every saved SSH target in parallel. It prints one JSON object per device and exits with status 1 if any device failed. Check each line for `error`. Use `raster devices` to list saved targets offline.
 
 ### Look back at an app spike
@@ -93,6 +95,8 @@ The chart keeps the last 60 detailed readings for each device. When you switch d
 Press **⌘D** to switch devices and **⌘J** to switch between the terminal and process list. The tmux option creates or rejoins a session named `raster`. Jobs continue after disconnecting while the host stays awake. A VM on your Mac pauses when the Mac sleeps.
 
 Raster uses the system SSH client and streams a [Python](src/linux.py) or [PowerShell](src/windows.ps1) collector over standard input. No service installation is required. Remote network usage is device-wide. Windows disk usage is also device-wide.
+
+A live Linux snapshot can use your existing OpenSSH control socket. Raster never starts a shared SSH connection. Interactive terminals and monitoring streams keep their own connections. Live Linux snapshots use a 400 ms interval for CPU and I/O. Streams keep the one-second process and three-second system intervals.
 
 ## Build from source
 
