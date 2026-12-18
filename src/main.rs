@@ -1,0 +1,1293 @@
+mod graphics;
+mod stats;
+
+use gpui::{prelude::*, *};
+use graphics::{Icons, graph, readout, shadow};
+use stats::{Report, Sample, Usage};
+use std::{
+    cmp::Ordering,
+    collections::{HashMap, VecDeque},
+    time::Duration,
+};
+
+const BG: u32 = 0x131416;
+const PANEL: u32 = 0x1e1f22;
+const BORDER: u32 = 0x333438;
+const TEXT: u32 = 0xf2f2f3;
+const SECONDARY: u32 = 0xb0b1b8;
+const MUTED: u32 = 0x8f919b;
+const GREEN: u32 = 0x72dfb0;
+const BLUE: u32 = 0x76aeff;
+const GIB: f64 = 1_073_741_824.;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Column {
+    Name,
+    Cpu,
+    Memory,
+    Disk,
+    Network,
+}
+
+const METRICS: [Column; 4] = [Column::Cpu, Column::Memory, Column::Disk, Column::Network];
+
+fn speed(n: u64) -> (String, &'static str) {
+    let units = ["B/s", "KB/s", "MB/s", "GB/s", "TB/s"];
+    let mut v = n as f64;
+    let mut i = 0;
+    while v >= 999.5 && i + 1 < units.len() {
+        v /= 1000.;
+        i += 1;
+    }
+    let value = if v < 100. && i > 0 {
+        format!("{v:.1}")
+    } else {
+        format!("{v:.0}")
+    };
+    (value, units[i])
+}
+
+fn speed_text(n: u64) -> String {
+    let (v, unit) = speed(n);
+    format!("{v} {unit}")
+}
+
+impl Column {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Name => "Name",
+            Self::Cpu => "CPU",
+            Self::Memory => "Memory",
+            Self::Disk => "Disk",
+            Self::Network => "Network",
+        }
+    }
+    fn color(self) -> u32 {
+        match self {
+            Self::Name => TEXT,
+            Self::Cpu => BLUE,
+            Self::Memory => 0xbda2ff,
+            Self::Disk => 0xffac6d,
+            Self::Network => GREEN,
+        }
+    }
+    fn symbol(self) -> &'static str {
+        match self {
+            Self::Cpu => "cpu",
+            Self::Memory => "memorychip",
+            Self::Disk => "internaldrive",
+            Self::Network => "arrow.up.arrow.down",
+            Self::Name => "square.grid.2x2",
+        }
+    }
+    fn value(self, u: Usage) -> Option<f64> {
+        match self {
+            Self::Name => None,
+            Self::Cpu => u.cpu,
+            Self::Memory => Some(u.memory as f64),
+            Self::Disk => u.disk.map(|[a, b]| (a + b) as f64),
+            Self::Network => u.network.map(|[a, b]| (a + b) as f64),
+        }
+    }
+
+    fn display(self, u: Usage, card: bool) -> (String, &'static str) {
+        let Some(v) = self.value(u) else {
+            return ("—".into(), "");
+        };
+        match self {
+            Self::Cpu if !card && v > 0.0 && v < 0.05 => ("<0.1".into(), "%"),
+            Self::Cpu => (format!("{v:.1}"), "%"),
+            Self::Memory if card => (format!("{:.1}", v / GIB), "GB"),
+            Self::Memory if v >= GIB => (format!("{:.2}", v / GIB), "GB"),
+            Self::Memory if v >= 1_048_576. => (format!("{:.0}", v / 1_048_576.), "MB"),
+            Self::Memory => (format!("{:.0}", v / 1024.), "KB"),
+            _ => speed(v as u64),
+        }
+    }
+
+    fn detail(self, u: Usage) -> String {
+        match self {
+            Self::Name => "Expand an app to see its processes".into(),
+            Self::Cpu => "Share of total CPU capacity across all cores".into(),
+            Self::Memory if u.resident_only => {
+                "Includes resident memory for protected processes".into()
+            }
+            Self::Memory => "Memory footprint, including compressed pages".into(),
+            Self::Disk => u
+                .disk
+                .map(|[a, b]| format!("Read {}    Write {}", speed_text(a), speed_text(b)))
+                .unwrap_or_else(|| "Disk counters unavailable".into()),
+            Self::Network => u
+                .network
+                .map(|[a, b]| format!("Download {}    Upload {}", speed_text(a), speed_text(b)))
+                .unwrap_or_else(|| "Network counters unavailable".into()),
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Filter {
+    All,
+    Apps,
+    Background,
+}
+
+impl stats::Group {
+    fn partial(&self, metric: Column) -> bool {
+        metric.value(self.usage).is_some()
+            && self.members.iter().any(|p| metric.value(p.usage).is_none())
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Detail {
+    Pause,
+    Chart(Column),
+    Cell(usize, Column),
+}
+
+struct Tip(Entity<Raster>, Detail);
+
+impl Render for Tip {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let text = self.0.read(cx).detail(self.1);
+        div()
+            .text_size(px(12.))
+            .text_color(rgb(TEXT))
+            .px(px(9.))
+            .py(px(6.))
+            .bg(rgb(0x2b2c30))
+            .border_1()
+            .border_color(rgb(0x44454a))
+            .max_w(px(352.))
+            .rounded(px(5.))
+            .shadow(shadow())
+            .child(text)
+    }
+}
+
+fn tip(cx: &Context<Raster>, detail: Detail) -> impl Fn(&mut Window, &mut App) -> AnyView + use<> {
+    let raster = cx.entity();
+    move |_, cx| {
+        cx.new(|cx| {
+            cx.observe(&raster, |_, _, cx| cx.notify()).detach();
+            Tip(raster.clone(), detail)
+        })
+        .into()
+    }
+}
+
+fn line() -> Div {
+    div().flex().items_center()
+}
+
+fn dot(color: u32) -> Div {
+    div().size(px(6.)).rounded_full().bg(rgb(color))
+}
+
+struct Raster {
+    focus: FocusHandle,
+    icons: Icons,
+    report: Option<Report>,
+    error: Option<&'static str>,
+    history: VecDeque<Usage>,
+    paused: bool,
+    filter: Filter,
+    query: String,
+    searching: bool,
+    select_all: bool,
+    sort: Column,
+    descending: bool,
+    expanded: HashMap<String, bool>,
+    rows: Vec<(usize, Option<usize>)>,
+    cursor: Option<(String, Option<i32>)>,
+    scroll: UniformListScrollHandle,
+    peak: f64,
+}
+
+impl Raster {
+    fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let focus = cx.focus_handle();
+        focus.focus(window);
+        cx.spawn(async move |view, cx| {
+            let mut previous = None;
+            loop {
+                let Ok(paused) = view.read_with(cx, |v, _| v.paused) else {
+                    break;
+                };
+                if paused {
+                    previous = None;
+                    cx.background_executor()
+                        .timer(Duration::from_millis(180))
+                        .await;
+                    continue;
+                }
+                let next =
+                    cx.background_executor()
+                        .timer(Duration::from_millis(if previous.is_some() {
+                            1000
+                        } else {
+                            400
+                        }));
+                let result = cx
+                    .background_executor()
+                    .spawn(async move {
+                        Sample::collect().map(|current| {
+                            let report = current.report(previous.as_ref());
+                            (current, report)
+                        })
+                    })
+                    .await;
+                previous = None;
+                if view
+                    .update(cx, |v, cx| {
+                        if v.paused {
+                            return;
+                        }
+                        match result {
+                            Ok((sample, report)) => {
+                                previous = Some(sample);
+                                if report.system.cpu.is_none() && v.report.is_some() {
+                                    return;
+                                }
+                                if v.history.len() == 60 {
+                                    v.history.pop_front();
+                                }
+                                v.history.push_back(report.system);
+                                v.report = Some(report);
+                                v.error = None;
+                                v.rebuild(false);
+                            }
+                            Err(reason) => v.error = Some(reason),
+                        }
+                        cx.notify();
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+                if previous.is_none() {
+                    cx.background_executor().timer(Duration::from_secs(2)).await;
+                } else {
+                    next.await;
+                }
+            }
+        })
+        .detach();
+        Self {
+            focus,
+            icons: Icons::default(),
+            report: None,
+            error: None,
+            history: VecDeque::new(),
+            paused: false,
+            filter: Filter::All,
+            query: String::new(),
+            searching: false,
+            select_all: false,
+            sort: Column::Memory,
+            descending: true,
+            expanded: HashMap::new(),
+            rows: Vec::new(),
+            cursor: None,
+            scroll: UniformListScrollHandle::default(),
+            peak: 0.,
+        }
+    }
+
+    fn detail(&self, detail: Detail) -> String {
+        match (detail, &self.report) {
+            (Detail::Pause, _) => if self.paused {
+                "Resume  ·  Space"
+            } else {
+                "Pause  ·  Space"
+            }
+            .into(),
+            (_, None) => "Reading system usage…".into(),
+            (Detail::Chart(Column::Memory), _) => {
+                "Used RAM, excluding file cache and reclaimable pages".into()
+            }
+            (Detail::Chart(m), Some(r)) => m.detail(r.system),
+            (Detail::Cell(index, m), Some(r)) => {
+                let Some(&(i, j)) = self.rows.get(index) else {
+                    return String::new();
+                };
+                let g = &r.groups[i];
+                let p = j.map(|n| &g.members[n]);
+                if m == Column::Name {
+                    if p.is_none() && g.members.len() > 1 {
+                        return format!("{}  ·  {} processes", g.name, g.members.len());
+                    }
+                    let p = p.unwrap_or(&g.members[0]);
+                    return format!("{}  ·  PID {}", p.name, p.pid);
+                }
+                let mut value = m.detail(p.map_or(g.usage, |p| p.usage));
+                if p.is_none() && g.partial(m) {
+                    value.push_str("  ·  Partial reading");
+                }
+                value
+            }
+        }
+    }
+
+    fn rebuild(&mut self, reset_scroll: bool) {
+        let Some(report) = &mut self.report else {
+            return;
+        };
+        let (metric, desc) = (self.sort, self.descending);
+        let compare = |left: &str, a, right: &str, b| {
+            let order = match (metric.value(a), metric.value(b)) {
+                (Some(x), Some(y)) => x.total_cmp(&y),
+                (None, Some(_)) => return Ordering::Greater,
+                (Some(_), None) => return Ordering::Less,
+                _ if metric == Column::Name => left.to_lowercase().cmp(&right.to_lowercase()),
+                _ => Ordering::Equal,
+            };
+            (if desc { order.reverse() } else { order }).then_with(|| left.cmp(right))
+        };
+        report.groups.sort_by(|a, b| {
+            compare(&a.name, a.usage, &b.name, b.usage).then_with(|| a.key.cmp(&b.key))
+        });
+        let q = self.query.trim().to_lowercase();
+        self.rows.clear();
+        self.peak = 0.;
+        for (i, g) in report.groups.iter_mut().enumerate() {
+            if (self.filter == Filter::Apps && !g.app)
+                || (self.filter == Filter::Background && g.app)
+            {
+                continue;
+            }
+            let direct = q.is_empty() || g.name.to_lowercase().contains(&q);
+            let matches =
+                |p: &stats::Process| p.name.to_lowercase().contains(&q) || p.pid.to_string() == q;
+            if !direct && !g.members.iter().any(matches) {
+                continue;
+            }
+            self.peak = self.peak.max(metric.value(g.usage).unwrap_or_default());
+            self.rows.push((i, None));
+            if g.members.len() > 1 && self.expanded.get(&g.key).copied().unwrap_or(!direct) {
+                g.members.sort_by(|a, b| {
+                    compare(&a.name, a.usage, &b.name, b.usage).then_with(|| a.pid.cmp(&b.pid))
+                });
+                for (j, p) in g.members.iter().enumerate() {
+                    if direct || matches(p) {
+                        self.rows.push((i, Some(j)));
+                    }
+                }
+            }
+        }
+        if reset_scroll {
+            self.cursor = None;
+            self.scroll.scroll_to_item_strict(0, ScrollStrategy::Top);
+        }
+    }
+
+    fn selected(&self, group: &stats::Group, child: Option<&stats::Process>) -> bool {
+        self.cursor
+            .as_ref()
+            .is_some_and(|(key, pid)| key == &group.key && *pid == child.map(|p| p.pid))
+    }
+
+    fn navigate(&mut self, key: &str, cx: &mut Context<Self>) {
+        let Some(r) = &self.report else { return };
+        if self.rows.is_empty() {
+            return;
+        }
+        let current = self.rows.iter().position(|&(i, j)| {
+            let g = &r.groups[i];
+            self.selected(g, j.map(|n| &g.members[n]))
+        });
+        let mut index = match (key, current) {
+            ("down", Some(i)) => (i + 1).min(self.rows.len() - 1),
+            ("up", Some(i)) => i.saturating_sub(1),
+            _ => current.unwrap_or(0),
+        };
+        let (i, j) = self.rows[index];
+        let g = &r.groups[i];
+        if key == "left" && j.is_some() {
+            index = self.rows[..index]
+                .iter()
+                .rposition(|row| row.1.is_none())
+                .unwrap_or(0);
+        } else if matches!(key, "left" | "right") && g.members.len() > 1 {
+            self.expanded.insert(g.key.clone(), key == "right");
+        }
+        self.cursor = Some((g.key.clone(), self.rows[index].1.map(|n| g.members[n].pid)));
+        self.searching = false;
+        self.rebuild(false);
+        self.scroll.scroll_to_item(
+            index,
+            if key == "down" {
+                ScrollStrategy::Bottom
+            } else {
+                ScrollStrategy::Top
+            },
+        );
+        cx.notify();
+    }
+
+    fn order(&mut self, column: Column, cx: &mut Context<Self>) {
+        self.descending = if self.sort == column {
+            !self.descending
+        } else {
+            column != Column::Name
+        };
+        self.sort = column;
+        self.searching = false;
+        self.rebuild(true);
+        cx.notify();
+    }
+
+    fn pause(&mut self, cx: &mut Context<Self>) {
+        self.paused = !self.paused;
+        self.searching = false;
+        cx.notify();
+    }
+
+    fn key(&mut self, e: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+        let k = &e.keystroke;
+        let replace = self.searching && self.select_all;
+        if k.modifiers.platform {
+            match k.key.as_str() {
+                "a" if self.searching => {
+                    self.select_all = true;
+                    cx.notify();
+                    return;
+                }
+                "c" | "x" if replace => {
+                    cx.write_to_clipboard(ClipboardItem::new_string(self.query.clone()));
+                    if k.key == "c" {
+                        return;
+                    }
+                    self.query.clear();
+                }
+                "v" => {
+                    if let Some(s) = cx.read_from_clipboard().and_then(|c| c.text()) {
+                        self.searching = true;
+                        if replace {
+                            self.query.clear();
+                        }
+                        self.query
+                            .push_str(s.lines().next().unwrap_or_default().trim());
+                    }
+                }
+                "backspace" => self.query.clear(),
+                "1" | "2" | "3" | "4" => {
+                    return self.order(METRICS[k.key.as_bytes()[0] as usize - b'1' as usize], cx);
+                }
+                _ => return,
+            }
+        } else if !k.modifiers.control {
+            match k.key.as_str() {
+                "escape" => {
+                    self.query.clear();
+                    self.searching = false;
+                }
+                "enter" => self.searching = false,
+                "up" | "down" => return self.navigate(&k.key, cx),
+                "left" | "right" if !self.searching => return self.navigate(&k.key, cx),
+                "backspace" if replace => self.query.clear(),
+                "backspace" => {
+                    self.query.pop();
+                }
+                "/" if !self.searching => self.searching = true,
+                "space" if !self.searching => return self.pause(cx),
+                "tab" => {
+                    self.filter = match self.filter {
+                        Filter::All => Filter::Apps,
+                        Filter::Apps => Filter::Background,
+                        Filter::Background => Filter::All,
+                    };
+                }
+                _ => {
+                    let Some(s) = &k.key_char else { return };
+                    if s.chars()
+                        .any(|c| c.is_control() || ('\u{f700}'..='\u{f8ff}').contains(&c))
+                    {
+                        return;
+                    }
+                    if replace {
+                        self.query.clear();
+                    }
+                    self.searching = true;
+                    self.query.push_str(s);
+                }
+            }
+        }
+        self.select_all = false;
+        // A previous collapse must not hide the helper a new search matched.
+        if self.searching {
+            self.expanded.retain(|_, open| *open);
+        }
+        self.rebuild(true);
+        cx.notify();
+    }
+
+    fn title(&self, compact: bool, fullscreen: bool, cx: &mut Context<Self>) -> Div {
+        let (status, color) = if self.paused {
+            ("Paused", 0xffb869)
+        } else if self.error.is_some() {
+            ("Retrying", 0xff8d89)
+        } else if self.report.is_none() {
+            ("Starting", MUTED)
+        } else {
+            ("Live", GREEN)
+        };
+        line()
+            .h(px(53.))
+            .child(readout(Some(format!("Raster, {status}"))))
+            .flex_none()
+            .pl(px(if fullscreen { 18. } else { 91. }))
+            .pr(px(19.))
+            .justify_between()
+            .child(
+                line()
+                    .gap(px(12.))
+                    .when(!fullscreen, |d| {
+                        d.child(div().w(px(1.)).h(px(14.)).bg(rgb(BORDER)))
+                    })
+                    .child(
+                        div()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_size(px(15.))
+                            .child("Raster"),
+                    )
+                    .when(!compact, |d| {
+                        d.when_some(self.report.as_ref(), |d, r| {
+                            d.child(
+                                div()
+                                    .text_color(rgb(MUTED))
+                                    .text_size(px(12.))
+                                    .child(format!(
+                                        "{}  ·  {} cores",
+                                        r.machine.chip(),
+                                        r.machine.cores
+                                    )),
+                            )
+                        })
+                    }),
+            )
+            .child(
+                line()
+                    .gap(px(9.))
+                    .child(dot(color))
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .text_color(rgb(SECONDARY))
+                            .child(status),
+                    )
+                    .child(
+                        line()
+                            .id("pause")
+                            .ml(px(4.))
+                            .justify_center()
+                            .w(px(32.))
+                            .h(px(26.))
+                            .rounded(px(5.))
+                            .bg(rgb(0x28292d))
+                            .border_1()
+                            .border_color(rgb(0x3c3e42))
+                            .shadow(shadow())
+                            .cursor_pointer()
+                            .hover(|s| s.bg(rgb(0x36373b)))
+                            .on_click(cx.listener(|v, _, _, cx| v.pause(cx)))
+                            .tooltip(tip(cx, Detail::Pause))
+                            .child(self.icons.get(
+                                if self.paused {
+                                    "play.fill"
+                                } else {
+                                    "pause.fill"
+                                },
+                                11.,
+                                TEXT,
+                            )),
+                    ),
+            )
+    }
+
+    fn card(&self, metric: Column, compact: bool, cx: &mut Context<Self>) -> Stateful<Div> {
+        let color = metric.color();
+        let mut samples: Vec<_> = self
+            .history
+            .iter()
+            .map(|u| metric.value(*u).map(|v| v as f32))
+            .collect();
+        let peak = samples.iter().flatten().copied().fold(0f32, f32::max);
+        let system = self.report.as_ref().map_or(Usage::default(), |r| r.system);
+        let (value, unit) = if self.report.is_none() {
+            ("—".to_owned(), "")
+        } else {
+            metric.display(system, true)
+        };
+        let max = match metric {
+            Column::Memory => self.report.as_ref().map_or(1., |r| r.machine.ram as f32),
+            Column::Cpu => (peak * 1.15).clamp(30., 100.),
+            _ => (peak * 1.1).max(1.),
+        };
+        if samples.first().is_some_and(Option::is_none) {
+            samples.remove(0);
+        }
+        let unit = match (metric, &self.report) {
+            (Column::Memory, Some(r)) => format!("/ {:.0} GB", r.machine.ram as f64 / GIB),
+            _ => unit.to_owned(),
+        };
+        line()
+            .flex_col()
+            .items_start()
+            .flex_1()
+            .min_w_0()
+            .h(px(if compact { 100. } else { 136. }))
+            .id(("card", metric as usize))
+            .rounded(px(7.))
+            .bg(rgb(PANEL))
+            .border_1()
+            .border_color(rgb(0x35363a))
+            .shadow(shadow())
+            .overflow_hidden()
+            .cursor_pointer()
+            .hover(|s| s.bg(rgb(0x222326)).border_color(rgb(0x4a4b50)))
+            .on_click(cx.listener(move |v, _, _, cx| v.order(metric, cx)))
+            .tooltip(tip(cx, Detail::Chart(metric)))
+            .child(readout(Some(format!("{} {value} {unit}", metric.label()))))
+            .child(
+                line()
+                    .w_full()
+                    .flex_none()
+                    .pt(px(if compact { 9. } else { 13. }))
+                    .px(px(14.))
+                    .gap(px(7.))
+                    .child(self.icons.get(metric.symbol(), 15., color))
+                    .child(
+                        div()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_size(px(13.))
+                            .text_color(rgb(0xd2d3d8))
+                            .child(metric.label()),
+                    ),
+            )
+            .child(
+                line()
+                    .flex_none()
+                    .h(px(if compact { 34. } else { 46. }))
+                    .pl(px(14.))
+                    .gap(px(4.))
+                    .child(
+                        div()
+                            .text_size(px(if compact { 23. } else { 30. }))
+                            .font_weight(FontWeight::MEDIUM)
+                            .child(value),
+                    )
+                    .child(
+                        div()
+                            .pt(px(if compact { 6. } else { 9. }))
+                            .text_size(px(if compact { 13. } else { 15. }))
+                            .text_color(rgb(SECONDARY))
+                            .child(unit),
+                    ),
+            )
+            .child(graph(samples, max, color))
+    }
+
+    fn cards(&self, compact: bool, cx: &mut Context<Self>) -> Div {
+        let gap = if compact { 8. } else { 11. };
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(gap))
+            .px(px(if compact { 12. } else { 18. }))
+            .flex_none()
+            .children(METRICS.chunks(if compact { 2 } else { 4 }).map(|chunk| {
+                line()
+                    .gap(px(gap))
+                    .children(chunk.iter().map(|m| self.card(*m, compact, cx)))
+            }))
+    }
+
+    fn toolbar(&self, narrow: bool, cx: &mut Context<Self>) -> Div {
+        let tabs = [
+            (Filter::All, "All"),
+            (Filter::Apps, "Apps"),
+            (Filter::Background, "Background"),
+        ];
+        let empty = self.query.is_empty();
+        let active = tabs.iter().find(|(f, _)| *f == self.filter).unwrap().1;
+        line()
+            .h(px(64.))
+            .child(readout(Some(format!(
+                "{active}, search {}, sorted by {} {}",
+                if empty { "empty" } else { &self.query },
+                self.sort.label(),
+                if self.descending {
+                    "descending"
+                } else {
+                    "ascending"
+                }
+            ))))
+            .px(px(if narrow { 12. } else { 18. }))
+            .justify_between()
+            .gap(px(10.))
+            .flex_none()
+            .child(
+                line()
+                    .flex_none()
+                    .p(px(2.))
+                    .rounded(px(6.))
+                    .border_1()
+                    .border_color(rgb(0x2a2b2e))
+                    .bg(rgb(0x0d0e10))
+                    .children(tabs.map(|(filter, label)| {
+                        let active = self.filter == filter;
+                        line()
+                            .id(label)
+                            .justify_center()
+                            .h(px(25.))
+                            .px(px(if narrow { 8. } else { 13. }))
+                            .rounded(px(4.))
+                            .border_1()
+                            .border_color(transparent_black())
+                            .cursor_pointer()
+                            .text_color(rgb(SECONDARY))
+                            .text_size(px(12.))
+                            .font_weight(FontWeight::MEDIUM)
+                            .when(active, |d| {
+                                d.bg(rgb(0x2b2c30))
+                                    .border_color(rgb(0x3b3c40))
+                                    .text_color(rgb(TEXT))
+                                    .shadow(shadow())
+                            })
+                            .hover(|s| s.text_color(rgb(TEXT)))
+                            .on_click(cx.listener(move |v, _, _, cx| {
+                                v.filter = filter;
+                                v.searching = false;
+                                v.rebuild(true);
+                                cx.notify();
+                            }))
+                            .child(label)
+                    })),
+            )
+            .child(
+                line()
+                    .id("search")
+                    .w(px(224.))
+                    .min_w_0()
+                    .h(px(30.))
+                    .px(px(9.))
+                    .gap(px(7.))
+                    .rounded(px(5.))
+                    .bg(rgb(0x1a1b1e))
+                    .cursor_text()
+                    .border_1()
+                    .border_color(rgb(if self.searching { BLUE } else { BORDER }))
+                    .on_click(cx.listener(|v, _, _, cx| {
+                        v.searching = true;
+                        v.select_all = false;
+                        cx.notify();
+                    }))
+                    .on_mouse_down_out(cx.listener(|v, _, _, cx| {
+                        if v.searching {
+                            v.searching = false;
+                            v.select_all = false;
+                            cx.notify();
+                        }
+                    }))
+                    .child(self.icons.get("magnifyingglass", 13., MUTED))
+                    .child(
+                        line()
+                            .flex_1()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .text_size(px(12.))
+                            .when(empty && self.searching, |d| {
+                                d.child(div().h(px(15.)).w(px(1.)).bg(rgb(BLUE)))
+                            })
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_color(rgb(if empty { MUTED } else { TEXT }))
+                                    .when(self.searching && self.select_all && !empty, |d| {
+                                        d.bg(rgb(0x315684))
+                                    })
+                                    .child(if empty {
+                                        if narrow {
+                                            "Search".into()
+                                        } else {
+                                            "Search name or PID".into()
+                                        }
+                                    } else {
+                                        self.query.clone()
+                                    }),
+                            )
+                            .when(!empty && self.searching && !self.select_all, |d| {
+                                d.child(div().h(px(15.)).w(px(1.)).bg(rgb(BLUE)))
+                            }),
+                    )
+                    .when(empty && !narrow, |d| {
+                        d.child(div().text_color(rgb(MUTED)).text_size(px(11.)).child("⌘ F"))
+                    })
+                    .when(!empty, |d| {
+                        d.child(
+                            line()
+                                .id("clear")
+                                .size(px(16.))
+                                .cursor_pointer()
+                                .justify_center()
+                                .child(self.icons.get("xmark.circle.fill", 13., MUTED))
+                                .on_click(cx.listener(|v, _, _, cx| {
+                                    cx.stop_propagation();
+                                    v.query.clear();
+                                    v.searching = false;
+                                    v.rebuild(true);
+                                    cx.notify();
+                                })),
+                        )
+                    }),
+            )
+    }
+
+    fn header(&self, columns: &[Column], width: f32, compact: bool, cx: &mut Context<Self>) -> Div {
+        let sorted = self.sort;
+        line()
+            .h(px(32.))
+            .flex_none()
+            .px(px(if compact { 12. } else { 22. }))
+            .bg(rgb(0x191a1d))
+            .border_y_1()
+            .border_color(rgb(0x2a2b2e))
+            .text_size(px(12.))
+            .children(std::iter::once(&Column::Name).chain(columns).map(|&m| {
+                let active = sorted == m;
+                let name = m == Column::Name;
+                line()
+                    .id(("heading", m as usize))
+                    .h_full()
+                    .gap(px(6.))
+                    .cursor_pointer()
+                    .text_color(rgb(if active { m.color() } else { SECONDARY }))
+                    .font_weight(FontWeight::MEDIUM)
+                    .hover(|s| s.text_color(rgb(TEXT)))
+                    .when(name, |d| d.flex_1().pl(px(if compact { 0. } else { 17. })))
+                    .when(!name, |d| d.w(px(width)).justify_end())
+                    .on_click(cx.listener(move |v, _, _, cx| v.order(m, cx)))
+                    .child(m.label())
+                    .when(active, |d| {
+                        d.child(self.icons.get(
+                            if self.descending {
+                                "arrow.down"
+                            } else {
+                                "arrow.up"
+                            },
+                            10.,
+                            m.color(),
+                        ))
+                    })
+            }))
+    }
+
+    fn row(
+        &self,
+        index: usize,
+        columns: &[Column],
+        width: f32,
+        compact: bool,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let (group_index, child_index) = self.rows[index];
+        let group = &self.report.as_ref().unwrap().groups[group_index];
+        let child = child_index.map(|j| &group.members[j]);
+        let expanded = self
+            .rows
+            .get(index + 1)
+            .is_some_and(|(i, j)| *i == group_index && j.is_some());
+        let multi = group.members.len() > 1 && child.is_none();
+        let name = child.map_or(&group.name, |p| &p.name);
+        let usage = child.map_or(group.usage, |p| p.usage);
+        let pid = child.unwrap_or(&group.members[0]).pid;
+        let selected = self.selected(group, child);
+        let mut spoken = self.detail(Detail::Cell(index, Column::Name));
+        if multi {
+            spoken.push_str(if expanded {
+                ", expanded"
+            } else {
+                ", collapsed"
+            });
+        }
+        if selected {
+            spoken.push_str(", selected");
+        }
+        let key = group.key.clone();
+        let label = line()
+            .flex_1()
+            .min_w_0()
+            .gap(px(7.))
+            .pr(px(6.))
+            .child(
+                line()
+                    .flex_none()
+                    .w(px(if child.is_some() { 32. } else { 10. }))
+                    .justify_end()
+                    .when(multi, |d| {
+                        d.child(self.icons.get(
+                            if expanded {
+                                "chevron.down"
+                            } else {
+                                "chevron.right"
+                            },
+                            10.,
+                            MUTED,
+                        ))
+                    })
+                    .when(child.is_some(), |d| {
+                        d.child(self.icons.get("arrow.turn.down.right", 11., MUTED))
+                    }),
+            )
+            .when(child.is_none(), |d| {
+                d.child(if key.ends_with(".app") && key.starts_with('/') {
+                    self.icons.get(&key, 24., 0)
+                } else {
+                    line().size(px(24.)).flex_none().justify_center().child(
+                        line()
+                            .size(px(19.))
+                            .rounded(px(4.))
+                            .bg(rgb(0x28292d))
+                            .border_1()
+                            .border_color(rgb(0x383a3f))
+                            .justify_center()
+                            .child(self.icons.get("terminal", 13., SECONDARY)),
+                    )
+                })
+            })
+            .child(
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .text_color(rgb(if child.is_some() { SECONDARY } else { TEXT }))
+                    .font_weight(if child.is_some() {
+                        FontWeight::NORMAL
+                    } else {
+                        FontWeight::MEDIUM
+                    })
+                    .child(name.clone()),
+            )
+            .when(multi || child.is_some(), |d| {
+                d.child(
+                    div()
+                        .text_size(px(11.))
+                        .flex_none()
+                        .text_color(rgb(MUTED))
+                        .child(if multi {
+                            group.members.len().to_string()
+                        } else {
+                            pid.to_string()
+                        }),
+                )
+            });
+        line()
+            .id(("row", index))
+            .h(px(if compact { 35. } else { 38. }))
+            .w_full()
+            .px(px(if compact { 12. } else { 22. }))
+            .border_b_1()
+            .border_color(rgb(0x212225))
+            .text_size(px(if compact { 12. } else { 13. }))
+            .when(child.is_some(), |d| d.bg(rgb(0x101113)))
+            .when(multi && expanded, |d| d.bg(rgb(0x202126)))
+            .hover(|s| s.bg(rgb(0x24262a)))
+            .when(selected, |d| d.bg(rgb(0x233550)))
+            .when(multi, |d| {
+                d.cursor_pointer().on_click(cx.listener(move |v, _, _, cx| {
+                    v.searching = false;
+                    v.cursor = None;
+                    v.expanded.insert(key.clone(), !expanded);
+                    v.rebuild(false);
+                    cx.notify();
+                }))
+            })
+            .child(
+                label
+                    .id("label")
+                    .tooltip(tip(cx, Detail::Cell(index, Column::Name))),
+            )
+            .children(columns.iter().map(|&m| {
+                let (number, unit) = m.display(usage, false);
+                let value = m.value(usage);
+                let active = self.sort == m;
+                let color = if value.is_none_or(|n| n == 0.) {
+                    MUTED
+                } else if active {
+                    TEXT
+                } else {
+                    0xc4c5cc
+                };
+                let mut text = format!(
+                    "{number}{}{unit}",
+                    if unit.is_empty() || unit == "%" {
+                        ""
+                    } else {
+                        " "
+                    }
+                );
+                if (m == Column::Memory && usage.resident_only) || (multi && group.partial(m)) {
+                    text.insert(0, '≈');
+                }
+                spoken.push_str(&format!(", {} {text}", m.label()));
+                line()
+                    .id(("cell", m as usize))
+                    .justify_end()
+                    .w(px(width))
+                    .h_full()
+                    .tooltip(tip(cx, Detail::Cell(index, m)))
+                    .text_color(rgb(color))
+                    .when(
+                        active
+                            && width >= 125.
+                            && child.is_none()
+                            && value.is_some()
+                            && self.peak > 0.,
+                        |d| {
+                            let n = (value.unwrap_or_default() / self.peak * 12.).round() as usize;
+                            d.child(line().gap(px(1.)).mr(px(8.)).flex_none().children(
+                                (0..12).map(|i| {
+                                    div().w(px(2.)).h(px(10.)).bg(if i < n {
+                                        rgb(m.color())
+                                    } else {
+                                        rgb(0x303135)
+                                    })
+                                }),
+                            ))
+                        },
+                    )
+                    .child(
+                        div()
+                            .text_right()
+                            .when(active && width >= 125., |d| d.w(px(74.)))
+                            .child(text),
+                    )
+            }))
+            .child(readout(Some(spoken)))
+    }
+
+    fn footer(&self, compact: bool) -> Div {
+        line()
+            .px(px(if compact { 12. } else { 20. }))
+            .h(px(35.))
+            .flex_none()
+            .justify_between()
+            .border_t_1()
+            .border_color(rgb(0x2a2b2e))
+            .bg(rgb(0x191a1c))
+            .text_color(rgb(SECONDARY))
+            .text_size(px(11.5))
+            .when_some(self.report.as_ref(), |d, r| {
+                let m = r.machine;
+                let count = r.groups.iter().filter(|g| g.app).count();
+                let status = if !r.network_ok {
+                    "App network unavailable".into()
+                } else if !self.query.is_empty() || self.filter != Filter::All {
+                    let n = self.rows.iter().filter(|(_, j)| j.is_none()).count();
+                    format!("{n} {}", if n == 1 { "result" } else { "results" })
+                } else if compact {
+                    format!("{} processes", r.count)
+                } else {
+                    format!("{count} apps   ·   {} processes", r.count)
+                };
+                let mut details = Vec::new();
+                if m.gpu >= 0 {
+                    details.push(format!("GPU  {}%", m.gpu));
+                }
+                if m.swap < u64::MAX {
+                    details.push(format!("Swap  {:.1} GB", m.swap as f64 / GIB));
+                }
+                if !compact && m.available < u64::MAX {
+                    details.push(format!("{:.1} GB free", m.available as f64 / 1e9));
+                }
+                let mut summary = format!("{status}, {}", details.join(", "));
+                if m.battery >= 0 {
+                    summary.push_str(&format!(", Battery {}%", m.battery));
+                }
+                d.child(readout(Some(summary))).child(status).child(
+                    line()
+                        .gap(px(if compact { 12. } else { 21. }))
+                        .children(details)
+                        .when(m.battery >= 0, |d| {
+                            d.child(
+                                line()
+                                    .gap(px(5.))
+                                    .child(self.icons.get(
+                                        match m.battery {
+                                            0..=12 => "battery.0percent",
+                                            13..=37 => "battery.25percent",
+                                            38..=62 => "battery.50percent",
+                                            63..=87 => "battery.75percent",
+                                            _ => "battery.100percent",
+                                        },
+                                        20.,
+                                        SECONDARY,
+                                    ))
+                                    .child(format!("{}%", m.battery)),
+                            )
+                        }),
+                )
+            })
+    }
+}
+
+actions!(raster, [Quit, Close, Hide, Minimize, Find, TogglePause]);
+
+impl Render for Raster {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let w: f32 = window.viewport_size().width.into();
+        let compact = w < 700.;
+        let narrow = w < 540.;
+        let columns: &'static [Column] = if !compact {
+            &METRICS
+        } else if self.sort == Column::Network {
+            &[Column::Memory, Column::Network]
+        } else if self.sort == Column::Disk {
+            &[Column::Memory, Column::Disk]
+        } else {
+            &[Column::Cpu, Column::Memory]
+        };
+        let width = if compact {
+            (w * 0.215).clamp(80., 110.)
+        } else {
+            (w * 0.151).clamp(102., 185.)
+        };
+        let mut font = font(".SystemUIFont");
+        font.features = FontFeatures(std::sync::Arc::new(vec![("tnum".into(), 1)]));
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .bg(rgb(BG))
+            .text_color(rgb(TEXT))
+            .font(font)
+            .text_size(px(13.))
+            .whitespace_nowrap()
+            .track_focus(&self.focus)
+            .on_action(|_: &Close, w, _| w.remove_window())
+            .on_action(|_: &Minimize, w, _| w.minimize_window())
+            .on_action(cx.listener(|v, _: &Find, _, cx| {
+                v.searching = true;
+                v.select_all = !v.query.is_empty();
+                cx.notify();
+            }))
+            .on_action(cx.listener(|v, _: &TogglePause, _, cx| v.pause(cx)))
+            .on_key_down(cx.listener(Self::key))
+            .child(self.title(compact, window.is_fullscreen(), cx))
+            .child(self.cards(compact, cx))
+            .child(self.toolbar(narrow, cx))
+            .child(self.header(columns, width, compact, cx))
+            .when_some(self.error, |d, error| {
+                d.child(
+                    line()
+                        .h(px(32.))
+                        .justify_center()
+                        .text_color(rgb(0xffb48d))
+                        .child(readout(Some(format!("{error}, retrying"))))
+                        .child(format!("{error} · Retrying…")),
+                )
+            })
+            .when(self.rows.is_empty(), |d| {
+                let message = if self.report.is_none() {
+                    if self.error.is_some() {
+                        "Waiting for macOS…"
+                    } else {
+                        "Reading system usage…"
+                    }
+                } else if self.query.is_empty() {
+                    "No processes in this view"
+                } else {
+                    "No matching apps or processes"
+                };
+                d.child(
+                    line()
+                        .flex_1()
+                        .justify_center()
+                        .text_color(rgb(SECONDARY))
+                        .child(readout(Some(message.into())))
+                        .child(message),
+                )
+            })
+            .when(!self.rows.is_empty(), |d| {
+                d.child(
+                    uniform_list(
+                        "processes",
+                        self.rows.len(),
+                        cx.processor(move |v, range: std::ops::Range<usize>, _, cx| {
+                            range
+                                .map(|i| v.row(i, columns, width, compact, cx))
+                                .collect::<Vec<_>>()
+                        }),
+                    )
+                    .track_scroll(self.scroll.clone())
+                    .min_h_0()
+                    .flex_1(),
+                )
+            })
+            .child(self.footer(compact))
+            .child(readout(None))
+    }
+}
+
+fn main() {
+    Application::new().run(|cx: &mut App| {
+        cx.on_action(|_: &Quit, cx| cx.quit());
+        cx.on_action(|_: &Hide, cx| cx.hide());
+        cx.bind_keys([
+            KeyBinding::new("cmd-q", Quit, None),
+            KeyBinding::new("cmd-w", Close, None),
+            KeyBinding::new("cmd-m", Minimize, None),
+            KeyBinding::new("cmd-h", Hide, None),
+            KeyBinding::new("cmd-f", Find, None),
+            KeyBinding::new("cmd-p", TogglePause, None),
+        ]);
+        cx.set_menus(vec![
+            Menu {
+                name: "Raster".into(),
+                items: vec![
+                    MenuItem::action("Hide Raster", Hide),
+                    MenuItem::separator(),
+                    MenuItem::action("Quit Raster", Quit),
+                ],
+            },
+            Menu {
+                name: "View".into(),
+                items: vec![
+                    MenuItem::action("Find App or Process", Find),
+                    MenuItem::action("Pause or Resume", TogglePause),
+                ],
+            },
+            Menu {
+                name: "Window".into(),
+                items: vec![
+                    MenuItem::action("Minimize", Minimize),
+                    MenuItem::action("Close", Close),
+                ],
+            },
+        ]);
+        cx.on_window_closed(|cx| {
+            if cx.windows().is_empty() {
+                cx.quit()
+            }
+        })
+        .detach();
+        let bounds = Bounds::centered(None, size(px(912.), px(738.)), cx);
+        cx.open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                window_min_size: Some(size(px(390.), px(500.))),
+                titlebar: Some(TitlebarOptions {
+                    title: Some("Raster".into()),
+                    appears_transparent: true,
+                    traffic_light_position: Some(point(px(19.), px(20.))),
+                }),
+                ..Default::default()
+            },
+            |window, cx| cx.new(|cx| Raster::new(window, cx)),
+        )
+        .expect("unable to open Raster");
+        cx.activate(true);
+    });
+}
