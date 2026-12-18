@@ -4,6 +4,7 @@ import time
 
 TICKS = os.sysconf("SC_CLK_TCK")
 PAGE = os.sysconf("SC_PAGE_SIZE")
+LOGIN_UID = os.getuid()
 
 
 def read(path):
@@ -34,8 +35,9 @@ def processes():
             disk = None
         # Kernel workers use slashes within their names, e.g. kworker/0:1.
         name = " ".join(name.replace("/", "∕").split()) or pid
-        # Use the standard login.defs range for regular users.
-        yield [int(pid), name, start, cpu, rss, disk, 1000 <= uid <= 60000]
+        # Lima can mirror a Mac login below the usual Linux UID range.
+        user = 1000 <= uid <= 60000 or (uid == LOGIN_UID and uid != 0)
+        yield [int(pid), name, start, cpu, rss, disk, user]
 
 
 def disk_totals():

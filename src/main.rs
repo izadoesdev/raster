@@ -1,6 +1,7 @@
 mod graphics;
 mod remote;
 mod stats;
+mod updates;
 
 use gpui::{prelude::*, *};
 use graphics::{Icons, graph, meter, readout, shadow, tween};
@@ -1656,6 +1657,7 @@ actions!(
     raster,
     [
         Quit,
+        CheckUpdates,
         Close,
         Hide,
         Minimize,
@@ -1806,6 +1808,7 @@ impl Render for Raster {
 
 fn main() {
     Application::new().run(|cx: &mut App| {
+        updates::init(cx);
         cx.on_action(|_: &Quit, cx| cx.quit());
         cx.on_action(|_: &Hide, cx| cx.hide());
         cx.bind_keys([
@@ -1823,6 +1826,8 @@ fn main() {
             Menu {
                 name: "Raster".into(),
                 items: vec![
+                    MenuItem::action("Check for Updates…", CheckUpdates),
+                    MenuItem::separator(),
                     MenuItem::action("Hide Raster", Hide),
                     MenuItem::separator(),
                     MenuItem::action("Quit Raster", Quit),

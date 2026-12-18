@@ -154,6 +154,106 @@ static NSWindow *dashboard(void) {
     return window;
 }
 
+static BOOL managedInstall, updateQueued, checkingUpdate, showUpdateResult;
+static NSString *const autoUpdateKey = @"AutomaticallyUpdateRaster";
+
+bool raster_update_queued(void) {
+    return updateQueued;
+}
+
+// Only a stable Raster release can trigger Homebrew. Never run an asset URL or command from the feed.
+static NSString *releaseVersion(NSData *data) {
+    id release = data ? [NSJSONSerialization JSONObjectWithData:data options:0 error:nil] : nil;
+    if (![release isKindOfClass:NSDictionary.class]) return nil;
+    NSString *tag = release[@"tag_name"];
+    if (![tag isKindOfClass:NSString.class] || tag.length > 48 ||
+        [tag rangeOfString:@"\\Araster-v[0-9]+[.][0-9]+[.][0-9]+\\z" options:NSRegularExpressionSearch].location == NSNotFound)
+        return nil;
+    return [tag substringFromIndex:@"raster-v".length];
+}
+
+static void updateResult(NSString *latest) {
+    NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
+    NSString *current = [NSBundle.mainBundle objectForInfoDictionaryKey:@"CFBundleShortVersionString"];
+    BOOL available = latest && current && [latest compare:current options:NSNumericSearch] == NSOrderedDescending;
+    BOOL automatic = managedInstall && [defaults boolForKey:autoUpdateKey];
+    if (latest) {
+        if (managedInstall && !available) [defaults setObject:NSDate.date forKey:@"LastRasterUpdateCheck"];
+        updateQueued = available && (automatic || updateQueued);
+    }
+    if (!showUpdateResult) return;
+    showUpdateResult = NO;
+    NSAlert *alert = [NSAlert new];
+    NSString *detail;
+    if (!latest) {
+        alert.messageText = @"Couldn’t check for updates";
+        detail = @"GitHub didn’t return a release. Try again later.";
+    } else if (!current || available) {
+        alert.messageText = [NSString stringWithFormat:@"Raster %@ is available", latest];
+        detail = managedInstall ? @"Homebrew can update Raster when you quit. Your current session stays open until then."
+                                : @"Download the new version from GitHub.";
+    } else {
+        alert.messageText = @"Raster is up to date";
+        detail = [NSString stringWithFormat:@"The latest public release is %@.", latest];
+    }
+    alert.informativeText = [NSString stringWithFormat:@"Installed version %@. %@%@", current ?: @"(development)", detail,
+        managedInstall ? @"" : @" Automatic updates require a Homebrew installation."];
+    BOOL offer = available && managedInstall;
+    [alert addButtonWithTitle:offer ? @"Update on Quit" : @"Done"];
+    if (offer) [alert addButtonWithTitle:@"Not Now"];
+    [alert addButtonWithTitle:@"View Releases"];
+    if (managedInstall) {
+        alert.showsSuppressionButton = YES;
+        alert.suppressionButton.title = @"Automatically install updates on quit";
+        alert.suppressionButton.state = automatic ? NSControlStateValueOn : NSControlStateValueOff;
+    }
+    [alert beginSheetModalForWindow:dashboard() completionHandler:^(NSModalResponse response) {
+        if (managedInstall) {
+            BOOL enabled = alert.suppressionButton.state == NSControlStateValueOn;
+            [defaults setBool:enabled forKey:autoUpdateKey];
+            if (offer) updateQueued = response == NSAlertFirstButtonReturn || (enabled && response != NSAlertSecondButtonReturn);
+            else if (!enabled) updateQueued = NO;
+        }
+        if (response == (offer ? NSAlertThirdButtonReturn : NSAlertSecondButtonReturn)) {
+            [NSWorkspace.sharedWorkspace openURL:[NSURL URLWithString:@"https://github.com/izadoesdev/homebrew-tap/releases/latest"]];
+        }
+    }];
+}
+
+static void checkRelease(BOOL manual) {
+    NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
+    if (!manual && (!managedInstall || ![defaults boolForKey:autoUpdateKey] || updateQueued)) return;
+    if (manual) showUpdateResult = YES;
+    if (checkingUpdate) return;
+    checkingUpdate = YES;
+    NSURL *url = [NSURL URLWithString:@"https://api.github.com/repos/izadoesdev/homebrew-tap/releases/latest"];
+    NSURLRequest *request = [NSURLRequest requestWithURL:url cachePolicy:NSURLRequestReloadIgnoringLocalCacheData timeoutInterval:12];
+    [[NSURLSession.sharedSession dataTaskWithRequest:request completionHandler:^(NSData *data, NSURLResponse *response, NSError *error) {
+        NSString *latest = !error && [(NSHTTPURLResponse *)response statusCode] == 200 ? releaseVersion(data) : nil;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            checkingUpdate = NO;
+            updateResult(latest);
+        });
+    }] resume];
+}
+
+void raster_check_updates(void) {
+    if (!dashboard().attachedSheet) checkRelease(YES);
+}
+
+void raster_updates_init(bool managed) {
+    managedInstall = managed;
+    if (!managed) return;
+    NSDate *previous = [NSUserDefaults.standardUserDefaults objectForKey:@"LastRasterUpdateCheck"];
+    NSTimeInterval day = 24 * 60 * 60;
+    NSTimer *timer = [NSTimer scheduledTimerWithTimeInterval:day repeats:YES block:^(__unused NSTimer *timer) {
+        checkRelease(NO);
+    }];
+    if (previous && -previous.timeIntervalSinceNow < day && previous.timeIntervalSinceNow <= 0)
+        timer.fireDate = [previous dateByAddingTimeInterval:day];
+    else checkRelease(NO);
+}
+
 @interface RasterDeviceChoice : NSObject
 @property NSInteger tag;
 @property (strong) NSPopUpButton *onSwitch;
