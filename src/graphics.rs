@@ -1,14 +1,30 @@
 use gpui::{prelude::*, *};
 use image::{Frame, RgbaImage};
-use std::{
-    cell::{Cell, RefCell},
-    collections::HashMap,
-    ffi::CString,
-    rc::Rc,
-    sync::Arc,
-};
+use std::{cell::RefCell, collections::HashMap, ffi::CString, sync::Arc, time::Instant};
 
 unsafe extern "C" {
+    pub fn raster_reduce_motion() -> bool;
+    fn raster_number(
+        index: u32,
+        text: *const libc::c_char,
+        live: bool,
+        x: f64,
+        y: f64,
+        w: f64,
+        h: f64,
+    );
+    fn raster_plot(
+        index: u32,
+        rgb: u32,
+        samples: *const f32,
+        n: usize,
+        tick: f64,
+        live: bool,
+        x: f64,
+        y: f64,
+        w: f64,
+        h: f64,
+    );
     fn raster_icon(key: *const libc::c_char, pixels: *mut u8, side: i32) -> bool;
     fn raster_readout(value: *const libc::c_char, x: f64, y: f64, width: f64, height: f64);
 }
@@ -81,52 +97,132 @@ pub fn shadow() -> Vec<BoxShadow> {
     ]
 }
 
+struct Motion {
+    from: f32,
+    to: f32,
+    start: Instant,
+}
+
+impl Motion {
+    fn value(&self, now: Instant) -> f32 {
+        let t = (now.duration_since(self.start).as_secs_f32() / 0.18).min(1.);
+        self.to + (self.from - self.to) * (1. - t).powi(3)
+    }
+
+    fn update(&mut self, target: f32, animate: bool, now: Instant, limit: f32) -> f32 {
+        if self.to != target {
+            self.from = self.value(now).clamp(target - limit, target + limit);
+            self.to = target;
+            self.start = now;
+        }
+        if !animate || (self.from - target).abs() < 0.5 {
+            self.from = target;
+        }
+        self.value(now)
+    }
+}
+
+// GPUI discards the state when the element scrolls offscreen.
+pub fn tween(window: &mut Window, id: impl Into<ElementId>, target: f32, animate: bool) -> f32 {
+    approach(window, id.into(), target, animate, f32::INFINITY)
+}
+
+pub fn rank_offset(window: &mut Window, index: usize, animate: bool) -> f32 {
+    // Large reorders enter from the adjacent row, never across unrelated controls.
+    approach(window, "rank".into(), index as f32, animate, 1.) - index as f32
+}
+
+fn approach(window: &mut Window, id: ElementId, target: f32, animate: bool, limit: f32) -> f32 {
+    window.with_global_id(id, |id, window| {
+        window.with_element_state(id, |state: Option<Motion>, window| {
+            let now = Instant::now();
+            let mut motion = state.unwrap_or(Motion {
+                from: target,
+                to: target,
+                start: now,
+            });
+            let value = motion.update(target, animate, now, limit);
+            if value != target {
+                window.request_animation_frame();
+            }
+            (value, motion)
+        })
+    })
+}
+
+pub fn number(metric: crate::Column, text: String, compact: bool, live: bool) -> impl IntoElement {
+    canvas(
+        |_, _, _| (),
+        move |bounds, _, _, _| {
+            let text = CString::new(text).unwrap_or_default();
+            unsafe {
+                raster_number(
+                    metric as u32 - 1,
+                    text.as_ptr(),
+                    live,
+                    bounds.left().into(),
+                    bounds.top().into(),
+                    bounds.size.width.into(),
+                    bounds.size.height.into(),
+                );
+            }
+        },
+    )
+    .w_full()
+    .h(px(if compact { 30. } else { 36. }))
+    .flex_none()
+}
+
+pub fn meter(level: f32, color: u32) -> impl IntoElement {
+    canvas(
+        |_, _, _| (),
+        move |bounds, _, window, _| {
+            window.paint_layer(bounds, |window| {
+                for i in 0..10 {
+                    let lit = (level - i as f32).clamp(0., 1.);
+                    let x = bounds.left() + px(i as f32 * 3.);
+                    let tint = Hsla::from(rgb(0x323337)).blend(Hsla::from(rgb(color)).opacity(lit));
+                    window.paint_quad(fill(
+                        Bounds::new(point(x, bounds.top()), size(px(2.), bounds.size.height)),
+                        tint,
+                    ));
+                }
+            });
+        },
+    )
+    .w(px(29.))
+    .h(px(9.))
+    .mr(px(6.))
+    .flex_none()
+}
+
 pub fn graph(
-    samples: Vec<Option<f32>>,
-    ceiling: f32,
-    color: u32,
+    drag: crate::ChartDrag,
+    samples: Vec<f32>,
+    tick: f64,
+    live: bool,
     selected: Option<usize>,
     warnings: Vec<(usize, u32)>,
-    chart_bounds: Rc<Cell<Bounds<Pixels>>>,
 ) -> impl IntoElement {
-    const BAYER: [[u8; 4]; 4] = [[0, 8, 2, 10], [12, 4, 14, 6], [3, 11, 1, 9], [15, 7, 13, 5]];
     canvas(
-        move |bounds, _, _| chart_bounds.set(bounds),
+        move |bounds, _, _| drag.bounds.set(bounds),
         move |bounds, _, window, _| {
-            let cols = (f32::from(bounds.size.width) / 2.).ceil() as usize;
-            let rows = (f32::from(bounds.size.height) / 2.) as usize;
-            if rows < 3 || cols < 3 || samples.is_empty() {
-                return;
+            unsafe {
+                raster_plot(
+                    drag.metric as u32 - 1,
+                    drag.metric.color(),
+                    samples.as_ptr(),
+                    samples.len(),
+                    tick,
+                    live,
+                    bounds.left().into(),
+                    bounds.top().into(),
+                    bounds.size.width.into(),
+                    bounds.size.height.into(),
+                );
             }
-            let mut prev = None;
-            for x in 0..cols {
-                let t = x as f32 * (samples.len() - 1) as f32 / (cols - 1) as f32;
-                let Some((a, b)) = samples[t.floor() as usize].zip(samples[t.ceil() as usize])
-                else {
-                    prev = None;
-                    continue;
-                };
-                let height = ((a + (b - a) * t.fract()) / ceiling).clamp(0., 1.);
-                let peak = (height * (rows - 1) as f32).round() as usize;
-                let old = prev.replace(peak).unwrap_or(peak);
-                let draw = |y: usize, n: usize, alpha: f32, window: &mut Window| {
-                    let origin = point(
-                        bounds.left() + px(x as f32 * 2.),
-                        bounds.bottom() - px((y + n) as f32 * 2.),
-                    );
-                    window.paint_quad(fill(
-                        Bounds::new(origin, size(px(2.), px(n as f32 * 2.))),
-                        Hsla::from(rgb(color)).opacity(alpha),
-                    ));
-                };
-                // A continuous two-point edge above an ordered, fading field of pixels.
-                draw(old.min(peak), 1 + old.abs_diff(peak), 0.96, window);
-                for y in 0..peak.min(old) {
-                    let h = y as f32 / peak as f32;
-                    if (BAYER[y % 4][x % 4] as f32 + 0.5) / 16. < 0.13 + h * h * 0.72 {
-                        draw(y, 1, 0.20 + 0.58 * h, window);
-                    }
-                }
+            if bounds.size.width < px(6.) || bounds.size.height < px(6.) || samples.is_empty() {
+                return;
             }
             let step = bounds.size.width / (samples.len() - 1).max(1) as f32;
             for (index, tint) in warnings {
@@ -146,10 +242,9 @@ pub fn graph(
                     Bounds::new(point(x, bounds.top()), size(px(1.), bounds.size.height)),
                     rgba(0xffffffab),
                 ));
-                if let Some(value) = samples[i] {
-                    let y = bounds.bottom()
-                        - (bounds.size.height - px(2.)) * (value / ceiling).clamp(0., 1.)
-                        - px(1.);
+                let value = samples[i];
+                if value >= 0. {
+                    let y = bounds.bottom() - (bounds.size.height - px(2.)) * value - px(1.);
                     let y = y.clamp(bounds.top() + px(3.), bounds.bottom() - px(3.));
                     window.paint_quad(
                         fill(
@@ -164,4 +259,30 @@ pub fn graph(
     )
     .w_full()
     .flex_1()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Motion;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn interrupted_motion_continues_from_the_visible_position_and_stops() {
+        let start = Instant::now();
+        let mut m = Motion {
+            from: 0.,
+            to: 0.,
+            start,
+        };
+        let at = |ms| start + Duration::from_millis(ms);
+        let track = f32::INFINITY;
+        assert_eq!(m.update(40., true, at(0), track), 0.);
+        let mid = m.value(at(60));
+        assert!(mid > 0. && mid < 40.);
+        assert!((m.update(90., true, at(60), track) - mid).abs() < 0.001);
+        assert_eq!(m.value(at(240)), 90.);
+        assert_eq!(m.update(2., true, at(300), 1.), 3.);
+        assert_eq!(m.update(4., false, at(310), track), 4.);
+        assert_eq!(m.update(4.1, true, at(320), track), 4.1);
+    }
 }

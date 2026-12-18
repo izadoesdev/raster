@@ -1,4 +1,4 @@
-use std::{collections::HashMap, mem, process::Command, time::Instant};
+use std::{collections::HashMap, mem, process::Command, sync::Arc, time::Instant};
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -35,6 +35,10 @@ pub enum Pressure {
 }
 
 impl Machine {
+    pub fn uptime(&self) -> f64 {
+        self.ticks as f64 * self.seconds_per_tick
+    }
+
     pub fn pressure(&self) -> Pressure {
         // The sysctl returns DISPATCH_MEMORYPRESSURE flags, not XNU's internal level.
         match self.pressure {
@@ -82,16 +86,27 @@ impl Usage {
 
 pub struct Process {
     pub pid: i32,
-    pub name: String,
+    path: Arc<str>,
     pub usage: Usage,
 }
 
+impl Process {
+    pub fn name(&self) -> &str {
+        base(&self.path)
+    }
+}
+
 pub struct Group {
-    pub key: String,
-    pub name: String,
+    pub key: Arc<str>,
     pub app: bool,
     pub usage: Usage,
     pub members: Vec<Process>,
+}
+
+impl Group {
+    pub fn name(&self) -> &str {
+        base(&self.key).trim_end_matches(".app")
+    }
 }
 
 pub struct Report {
@@ -104,7 +119,7 @@ pub struct Report {
 }
 
 struct Counters {
-    path: String,
+    path: Arc<str>,
     executable: String,
     coalition: Option<u64>,
     parent: i32,
@@ -188,7 +203,7 @@ fn rusage(pid: i32) -> Option<libc::rusage_info_v2> {
 fn native_counters(
     pid: i32,
     parent: i32,
-    path: String,
+    path: Arc<str>,
     executable: String,
     r: libc::rusage_info_v2,
     scale: f64,
@@ -211,7 +226,7 @@ fn native_counters(
     }
 }
 
-fn read_process(line: &str, scale: f64) -> Option<(i32, Counters)> {
+fn read_process(line: &str, scale: f64, previous: Option<&Sample>) -> Option<(i32, Counters)> {
     let mut rest = line.trim_start();
     let mut next = || {
         let (value, tail) = rest.split_once(char::is_whitespace)?;
@@ -231,11 +246,16 @@ fn read_process(line: &str, scale: f64) -> Option<(i32, Counters)> {
     } else {
         String::new()
     };
-    let path = if !rest.starts_with('/') && !physical.is_empty() {
-        physical.clone()
+    let name = if !rest.starts_with('/') && !physical.is_empty() {
+        physical.as_str()
     } else {
-        rest.to_owned()
+        rest
     };
+    // History shares unchanged paths across samples, including protected processes.
+    let path = previous
+        .and_then(|s| s.processes.get(&pid))
+        .filter(|old| old.path.as_ref() == name)
+        .map_or_else(|| Arc::from(name), |old| old.path.clone());
     if let Some(r) = usage {
         return Some((pid, native_counters(pid, parent, path, physical, r, scale)));
     }
@@ -346,7 +366,7 @@ fn processes(
             all.extend(
                 String::from_utf8_lossy(&output.stdout)
                     .lines()
-                    .filter_map(|s| read_process(s, scale)),
+                    .filter_map(|s| read_process(s, scale, previous)),
             );
             if all.len() > known {
                 return Ok(all);
@@ -479,15 +499,18 @@ impl Sample {
                 .entry(key)
                 .and_modify(|g| g.usage.add(usage))
                 .or_insert_with(|| Group {
-                    key: key.to_owned(),
-                    name: base(key).trim_end_matches(".app").to_owned(),
+                    key: if key == p.path.as_ref() {
+                        p.path.clone()
+                    } else {
+                        key.into()
+                    },
                     app: is_app(key),
                     usage,
                     // Most groups have one process. Avoid reserving four per snapshot.
                     members: Vec::with_capacity(1),
                 });
             group.members.push(Process {
-                name: base(&p.path).to_owned(),
+                path: p.path.clone(),
                 pid,
                 usage,
             });
@@ -522,7 +545,7 @@ mod tests {
     fn installed_app_groups_helpers_and_child_tools_once() {
         let process = |parent, path: &str| Counters {
             parent,
-            path: path.to_owned(),
+            path: path.into(),
             executable: path.to_owned(),
             coalition: None,
             start: 42,
@@ -568,7 +591,7 @@ mod tests {
         let report = sample.report(Some(&previous));
         assert_eq!(report.groups.len(), 2);
         let app = report.groups.iter().find(|g| g.app).unwrap();
-        assert_eq!(app.name, "Art");
+        assert_eq!(app.name(), "Art");
         assert_eq!(app.members.len(), 3);
         assert_eq!(app.usage.memory, 6000);
         assert_eq!(app.usage.disk, Some([150, 0]));
@@ -627,7 +650,7 @@ mod tests {
             1.,
         );
         let current = refresh(pid, &old, 1.).unwrap();
-        assert_eq!(current.path, old.path);
+        assert!(Arc::ptr_eq(&current.path, &old.path));
         assert_eq!(current.parent, unsafe { libc::getppid() });
         old.start += 1;
         assert!(refresh(pid, &old, 1.).is_none());

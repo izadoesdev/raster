@@ -14,3 +14,7 @@ cc = "1"
 
 [profile.release]
 strip = "symbols"
+opt-level = "s"
+lto = "thin"
+codegen-units = 1
+panic = "abort"

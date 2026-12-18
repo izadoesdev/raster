@@ -2,14 +2,15 @@ mod graphics;
 mod stats;
 
 use gpui::{prelude::*, *};
-use graphics::{Icons, graph, readout, shadow};
+use graphics::{Icons, graph, meter, readout, shadow, tween};
 use stats::{Pressure, Report, Sample, Usage};
 use std::{
     cell::Cell,
     cmp::Ordering,
     collections::{HashMap, VecDeque},
     rc::Rc,
-    time::Duration,
+    sync::Arc,
+    time::{Duration, Instant},
 };
 
 const BG: u32 = 0x131416;
@@ -177,20 +178,30 @@ enum Detail {
 struct Tip(Entity<Raster>, Detail);
 
 impl Render for Tip {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let text = self.0.read(cx).detail(self.1);
-        div()
-            .text_size(px(12.))
-            .text_color(rgb(TEXT))
-            .px(px(9.))
-            .py(px(6.))
-            .bg(rgb(0x2b2c30))
-            .border_1()
-            .border_color(rgb(0x44454a))
-            .max_w(px(352.))
-            .rounded(px(5.))
-            .shadow(shadow())
-            .child(text)
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let raster = self.0.read(cx);
+        let text = raster.detail(self.1);
+        // The native chart layers sit above GPUI. Keep their help below the plots.
+        let clearance = if matches!(self.1, Detail::Chart(_)) {
+            let bottom = raster.plots.last().unwrap().bounds.get().bottom();
+            (bottom + px(5.) - window.mouse_position().y).max(px(0.))
+        } else {
+            px(0.)
+        };
+        div().pt(clearance).child(
+            div()
+                .text_size(px(12.))
+                .text_color(rgb(TEXT))
+                .px(px(9.))
+                .py(px(6.))
+                .bg(rgb(0x2b2c30))
+                .border_1()
+                .border_color(rgb(0x44454a))
+                .max_w(px(352.))
+                .rounded(px(5.))
+                .shadow(shadow())
+                .child(text),
+        )
     }
 }
 
@@ -235,7 +246,7 @@ impl History {
             || frames
                 .front()
                 .zip(frames.back())
-                .is_some_and(|(a, b)| b.timestamp - a.timestamp >= HISTORY as i64)
+                .is_some_and(|(a, b)| b.timestamp - a.timestamp > HISTORY as i64)
         {
             frames.pop_front();
         }
@@ -275,18 +286,20 @@ impl History {
 struct Raster {
     focus: FocusHandle,
     icons: Icons,
+    plots: [ChartDrag; 4],
+    motion: bool,
     error: Option<&'static str>,
     history: History,
-    paused: bool,
+    sampling: Option<Task<()>>,
     filter: Filter,
     query: String,
     searching: bool,
     select_all: bool,
     sort: Column,
     descending: bool,
-    expanded: HashMap<String, bool>,
+    expanded: HashMap<Arc<str>, bool>,
     rows: Vec<(usize, Option<usize>)>,
-    cursor: Option<(String, Option<i32>)>,
+    cursor: Option<(Arc<str>, Option<i32>)>,
     scroll: UniformListScrollHandle,
     peak: f64,
 }
@@ -295,26 +308,46 @@ impl Raster {
     fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let focus = cx.focus_handle();
         focus.focus(window);
+        Self {
+            focus,
+            icons: Icons::default(),
+            plots: METRICS.map(|metric| ChartDrag {
+                metric,
+                bounds: Rc::default(),
+            }),
+            motion: true,
+            error: None,
+            history: History::default(),
+            sampling: Some(Self::sample(cx)),
+            filter: Filter::All,
+            query: String::new(),
+            searching: false,
+            select_all: false,
+            sort: Column::Memory,
+            descending: true,
+            expanded: HashMap::new(),
+            rows: Vec::new(),
+            cursor: None,
+            scroll: UniformListScrollHandle::default(),
+            peak: 0.,
+        }
+    }
+
+    fn sample(cx: &mut Context<Self>) -> Task<()> {
         cx.spawn(async move |view, cx| {
             let mut previous = None;
+            let mut deadline = Instant::now();
             loop {
-                let Ok(paused) = view.read_with(cx, |v, _| v.paused) else {
-                    break;
+                // Anchor readings to the same second grid even when macOS coalesces timers.
+                let now = Instant::now();
+                deadline = if previous.is_none() {
+                    now + Duration::from_millis(400)
+                } else if now.saturating_duration_since(deadline) >= Duration::from_secs(1) {
+                    now + Duration::from_secs(1)
+                } else {
+                    deadline + Duration::from_secs(1)
                 };
-                if paused {
-                    previous = None;
-                    cx.background_executor()
-                        .timer(Duration::from_millis(180))
-                        .await;
-                    continue;
-                }
-                let next =
-                    cx.background_executor()
-                        .timer(Duration::from_millis(if previous.is_some() {
-                            1000
-                        } else {
-                            400
-                        }));
+                let next = cx.background_executor().timer(deadline - now);
                 let result = cx
                     .background_executor()
                     .spawn(async move {
@@ -327,9 +360,6 @@ impl Raster {
                 previous = None;
                 if view
                     .update(cx, |v, cx| {
-                        if v.paused {
-                            return;
-                        }
                         match result {
                             Ok((sample, report)) => {
                                 previous = Some(sample);
@@ -359,25 +389,6 @@ impl Raster {
                 }
             }
         })
-        .detach();
-        Self {
-            focus,
-            icons: Icons::default(),
-            error: None,
-            history: History::default(),
-            paused: false,
-            filter: Filter::All,
-            query: String::new(),
-            searching: false,
-            select_all: false,
-            sort: Column::Memory,
-            descending: true,
-            expanded: HashMap::new(),
-            rows: Vec::new(),
-            cursor: None,
-            scroll: UniformListScrollHandle::default(),
-            peak: 0.,
-        }
     }
 
     fn detail(&self, detail: Detail) -> String {
@@ -385,7 +396,7 @@ impl Raster {
             (Detail::Pause, _) if self.history.selected.is_some() => {
                 "Return to live  ·  Space".into()
             }
-            (Detail::Pause, _) => if self.paused {
+            (Detail::Pause, _) => if self.sampling.is_none() {
                 "Resume  ·  Space"
             } else {
                 "Pause  ·  Space"
@@ -414,10 +425,10 @@ impl Raster {
                 let p = j.map(|n| &g.members[n]);
                 if m == Column::Name {
                     if p.is_none() && g.members.len() > 1 {
-                        return format!("{}  ·  {} processes", g.name, g.members.len());
+                        return format!("{}  ·  {} processes", g.name(), g.members.len());
                     }
                     let p = p.unwrap_or(&g.members[0]);
-                    return format!("{}  ·  PID {}", p.name, p.pid);
+                    return format!("{}  ·  PID {}", p.name(), p.pid);
                 }
                 let mut value = m.detail(p.map_or(g.usage, |p| p.usage));
                 if p.is_none() && g.partial(m) {
@@ -445,7 +456,7 @@ impl Raster {
             (if desc { order.reverse() } else { order }).then_with(|| left.cmp(right))
         };
         report.groups.sort_by(|a, b| {
-            compare(&a.name, a.usage, &b.name, b.usage).then_with(|| a.key.cmp(&b.key))
+            compare(a.name(), a.usage, b.name(), b.usage).then_with(|| a.key.cmp(&b.key))
         });
         let q = self.query.trim().to_lowercase();
         self.rows.clear();
@@ -456,9 +467,9 @@ impl Raster {
             {
                 continue;
             }
-            let direct = q.is_empty() || g.name.to_lowercase().contains(&q);
+            let direct = q.is_empty() || g.name().to_lowercase().contains(&q);
             let matches =
-                |p: &stats::Process| p.name.to_lowercase().contains(&q) || p.pid.to_string() == q;
+                |p: &stats::Process| p.name().to_lowercase().contains(&q) || p.pid.to_string() == q;
             if !direct && !g.members.iter().any(matches) {
                 continue;
             }
@@ -466,7 +477,7 @@ impl Raster {
             self.rows.push((i, None));
             if g.members.len() > 1 && self.expanded.get(&g.key).copied().unwrap_or(!direct) {
                 g.members.sort_by(|a, b| {
-                    compare(&a.name, a.usage, &b.name, b.usage).then_with(|| a.pid.cmp(&b.pid))
+                    compare(a.name(), a.usage, b.name(), b.usage).then_with(|| a.pid.cmp(&b.pid))
                 });
                 for (j, p) in g.members.iter().enumerate() {
                     if direct || matches(p) {
@@ -540,12 +551,15 @@ impl Raster {
     }
 
     fn pause(&mut self, cx: &mut Context<Self>) {
-        if self.history.selected.is_some() {
-            self.paused = false;
+        let inspecting = self.history.selected.is_some();
+        if inspecting {
             self.history.resume();
             self.rebuild(true);
-        } else {
-            self.paused = !self.paused;
+        }
+        if self.sampling.is_none() {
+            self.sampling = Some(Self::sample(cx));
+        } else if !inspecting {
+            self.sampling = None;
         }
         self.searching = false;
         cx.notify();
@@ -670,12 +684,13 @@ impl Raster {
         cx.notify();
     }
 
-    fn title(&self, compact: bool, fullscreen: bool, cx: &mut Context<Self>) -> Div {
+    fn title(&self, compact: bool, window: &mut Window, cx: &mut Context<Self>) -> Div {
+        let fullscreen = window.is_fullscreen();
         let time = self.history.time();
         let inspecting = time.is_some();
         let (status, color) = if let Some(t) = time.as_deref() {
             (t, SECONDARY)
-        } else if self.paused {
+        } else if self.sampling.is_none() {
             ("Paused", 0xffb869)
         } else if self.error.is_some() {
             ("Retrying", 0xff8d89)
@@ -685,15 +700,15 @@ impl Raster {
             ("Live", GREEN)
         };
         line()
-            .h(px(53.))
+            .h(px(45.))
             .child(readout(Some(if inspecting {
                 format!("Raster, history at {status}. Space returns to live.")
             } else {
                 format!("Raster, {status}")
             })))
             .flex_none()
-            .pl(px(if fullscreen { 18. } else { 91. }))
-            .pr(px(19.))
+            .pl(px(if fullscreen { 14. } else { 85. }))
+            .pr(px(14.))
             .justify_between()
             .child(
                 line()
@@ -741,9 +756,15 @@ impl Raster {
                             .id("pause")
                             .ml(px(4.))
                             .justify_center()
-                            .w(px(if inspecting { 62. } else { 32. }))
+                            .w(px(tween(
+                                window,
+                                "live-width",
+                                if inspecting { 59. } else { 29. },
+                                self.motion,
+                            )))
+                            .overflow_hidden()
                             .gap(px(5.))
-                            .h(px(26.))
+                            .h(px(24.))
                             .rounded(px(5.))
                             .bg(rgb(0x28292d))
                             .border_1()
@@ -754,7 +775,7 @@ impl Raster {
                             .on_click(cx.listener(|v, _, _, cx| v.pause(cx)))
                             .tooltip(tip(cx, Detail::Pause))
                             .child(self.icons.get(
-                                if inspecting || self.paused {
+                                if inspecting || self.sampling.is_none() {
                                     "play.fill"
                                 } else {
                                     "pause.fill"
@@ -769,47 +790,44 @@ impl Raster {
             )
     }
 
-    fn card(&self, metric: Column, compact: bool, cx: &mut Context<Self>) -> Stateful<Div> {
+    fn card(&self, drag: ChartDrag, compact: bool, cx: &mut Context<Self>) -> Stateful<Div> {
+        let metric = drag.metric;
         let color = metric.color();
-        let bounds = Rc::new(Cell::default());
-        let samples: Vec<_> = self
-            .history
-            .frames
+        let frames = &self.history.frames;
+        let report = self.history.current();
+        let (value, unit) =
+            report.map_or_else(|| ("—".into(), ""), |r| metric.display(r.system, true));
+        let mut samples: Vec<_> = frames
             .iter()
-            .map(|r| metric.value(r.system).map(|v| v as f32))
+            .map(|r| metric.value(r.system).map_or(-1., |v| v as f32))
             .collect();
-        let peak = samples.iter().flatten().copied().fold(0f32, f32::max);
-        let system = self
-            .history
-            .current()
-            .map_or(Usage::default(), |r| r.system);
-        let (value, unit) = if self.history.current().is_none() {
-            ("—".to_owned(), "")
-        } else {
-            metric.display(system, true)
-        };
+        let peak = samples.iter().copied().fold(0f32, f32::max);
         let max = match metric {
-            Column::Memory => self.history.current().map_or(1., |r| r.machine.ram as f32),
+            Column::Memory => report.map_or(1., |r| r.machine.ram as f32),
             Column::Cpu => (peak * 1.15).clamp(30., 100.),
             _ => (peak * 1.1).max(1.),
         };
+        for sample in &mut samples {
+            *sample = (*sample / max).min(1.);
+        }
+        let memory = report.filter(|_| metric == Column::Memory);
+        let pressure = memory.map(|r| r.machine.pressure());
         let mut warnings = Vec::new();
-        let pressure = if metric == Column::Memory {
-            for (i, r) in self.history.frames.iter().enumerate() {
+        if memory.is_some() {
+            for (i, r) in frames.iter().enumerate() {
                 let p = r.machine.pressure();
                 if matches!(p, Pressure::Warning | Pressure::Critical) {
                     warnings.push((i, p.color()));
                 }
             }
-            self.history.current().map(|r| r.machine.pressure())
-        } else {
-            None
-        };
-        let unit = match (metric, self.history.current()) {
-            (Column::Memory, Some(r)) => format!("/ {:.0} GB", r.machine.ram as f64 / GIB),
-            _ => unit.to_owned(),
-        };
-        let mut description = format!("{} {value} {unit}", metric.label());
+        }
+        let unit = memory.map_or_else(
+            || unit.to_owned(),
+            |r| format!("/ {:.0} GB", r.machine.ram as f64 / GIB),
+        );
+        let live = self.motion && self.sampling.is_some() && self.history.selected.is_none();
+        let text = format!("{value} {unit}");
+        let mut description = format!("{} {text}", metric.label());
         if let Some(p) = pressure {
             description.push_str(&format!(", memory pressure {}", p.label()));
         }
@@ -818,9 +836,9 @@ impl Raster {
             .items_start()
             .flex_1()
             .min_w_0()
-            .h(px(if compact { 100. } else { 136. }))
+            .h(px(if compact { 86. } else { 112. }))
             .id(("card", metric as usize))
-            .rounded(px(7.))
+            .rounded(px(6.))
             .bg(rgb(PANEL))
             .border_1()
             .border_color(rgb(0x35363a))
@@ -830,13 +848,7 @@ impl Raster {
             .hover(|s| s.bg(rgb(0x222326)).border_color(rgb(0x4a4b50)))
             .on_click(cx.listener(move |v, _, _, cx| v.order(metric, cx)))
             .when(samples.len() > 1, |d| {
-                d.on_drag(
-                    ChartDrag {
-                        metric,
-                        bounds: bounds.clone(),
-                    },
-                    |_, _, _, cx| cx.new(|_| Empty),
-                )
+                d.on_drag(drag.clone(), |_, _, _, cx| cx.new(|_| Empty))
             })
             .when(self.history.selected.is_none(), |d| {
                 d.tooltip(tip(cx, Detail::Chart(metric)))
@@ -846,9 +858,9 @@ impl Raster {
                 line()
                     .w_full()
                     .flex_none()
-                    .pt(px(if compact { 9. } else { 13. }))
-                    .px(px(14.))
-                    .gap(px(7.))
+                    .pt(px(if compact { 7. } else { 10. }))
+                    .px(px(11.))
+                    .gap(px(6.))
                     .child(self.icons.get(metric.symbol(), 15., color))
                     .child(
                         div()
@@ -877,61 +889,56 @@ impl Raster {
                         )
                     }),
             )
-            .child(
-                line()
-                    .flex_none()
-                    .h(px(if compact { 34. } else { 46. }))
-                    .pl(px(14.))
-                    .gap(px(4.))
-                    .child(
-                        div()
-                            .text_size(px(if compact { 23. } else { 30. }))
-                            .font_weight(FontWeight::MEDIUM)
-                            .child(value),
-                    )
-                    .child(
-                        div()
-                            .pt(px(if compact { 6. } else { 9. }))
-                            .text_size(px(if compact { 13. } else { 15. }))
-                            .text_color(rgb(SECONDARY))
-                            .child(unit),
-                    ),
-            )
+            .child(graphics::number(metric, text, compact, live))
             .child(graph(
+                drag,
                 samples,
-                max,
-                color,
+                frames.back().map_or(0., |r| r.machine.uptime()),
+                live,
                 self.history.selected,
                 warnings,
-                bounds,
             ))
     }
 
     fn cards(&self, compact: bool, cx: &mut Context<Self>) -> Div {
-        let gap = if compact { 8. } else { 11. };
+        let gap = if compact { 7. } else { 9. };
         div()
             .flex()
             .flex_col()
             .gap(px(gap))
-            .px(px(if compact { 12. } else { 18. }))
+            .px(px(if compact { 10. } else { 14. }))
             .flex_none()
-            .children(METRICS.chunks(if compact { 2 } else { 4 }).map(|chunk| {
+            .children(self.plots.chunks(if compact { 2 } else { 4 }).map(|chunk| {
                 line()
                     .gap(px(gap))
-                    .children(chunk.iter().map(|m| self.card(*m, compact, cx)))
+                    .children(chunk.iter().map(|d| self.card(d.clone(), compact, cx)))
             }))
     }
 
-    fn toolbar(&self, narrow: bool, cx: &mut Context<Self>) -> Div {
+    fn toolbar(&self, narrow: bool, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let tabs = [
             (Filter::All, "All"),
             (Filter::Apps, "Apps"),
             (Filter::Background, "Background"),
         ];
+        let widths = if narrow {
+            [35., 47., 89.]
+        } else {
+            [41., 54., 98.]
+        };
+        let active = self.filter as usize;
+        let x = tween(window, "tab-x", widths[..active].iter().sum(), self.motion);
+        let width = tween(window, "tab-width", widths[active], self.motion);
+        let focus = tween(
+            window,
+            "search-focus",
+            self.searching as u8 as f32,
+            self.motion,
+        );
+        let active = tabs[active].1;
         let empty = self.query.is_empty();
-        let active = tabs.iter().find(|(f, _)| *f == self.filter).unwrap().1;
         line()
-            .h(px(64.))
+            .h(px(49.))
             .child(readout(Some(format!(
                 "{active}, search {}, sorted by {} {}",
                 if empty { "empty" } else { &self.query },
@@ -942,7 +949,7 @@ impl Raster {
                     "ascending"
                 }
             ))))
-            .px(px(if narrow { 12. } else { 18. }))
+            .px(px(if narrow { 10. } else { 14. }))
             .justify_between()
             .gap(px(10.))
             .flex_none()
@@ -954,49 +961,63 @@ impl Raster {
                     .border_1()
                     .border_color(rgb(0x2a2b2e))
                     .bg(rgb(0x0d0e10))
-                    .children(tabs.map(|(filter, label)| {
-                        let active = self.filter == filter;
-                        line()
-                            .id(label)
-                            .justify_center()
-                            .h(px(25.))
-                            .px(px(if narrow { 8. } else { 13. }))
+                    .relative()
+                    .child(
+                        div()
+                            .absolute()
+                            .left(px(2. + x))
+                            .top(px(2.))
+                            .w(px(width))
+                            .h(px(23.))
                             .rounded(px(4.))
+                            .bg(rgb(0x2b2c30))
                             .border_1()
-                            .border_color(transparent_black())
-                            .cursor_pointer()
-                            .text_color(rgb(SECONDARY))
-                            .text_size(px(12.))
-                            .font_weight(FontWeight::MEDIUM)
-                            .when(active, |d| {
-                                d.bg(rgb(0x2b2c30))
-                                    .border_color(rgb(0x3b3c40))
-                                    .text_color(rgb(TEXT))
-                                    .shadow(shadow())
-                            })
-                            .hover(|s| s.text_color(rgb(TEXT)))
-                            .on_click(cx.listener(move |v, _, _, cx| {
-                                v.filter = filter;
-                                v.searching = false;
-                                v.rebuild(true);
-                                cx.notify();
-                            }))
-                            .child(label)
-                    })),
+                            .border_color(rgb(0x3b3c40))
+                            .shadow(shadow()),
+                    )
+                    .children(
+                        tabs.into_iter()
+                            .zip(widths)
+                            .map(|((filter, label), width)| {
+                                line()
+                                    .id(label)
+                                    .justify_center()
+                                    .h(px(23.))
+                                    .w(px(width))
+                                    .cursor_pointer()
+                                    .text_color(rgb(if self.filter == filter {
+                                        TEXT
+                                    } else {
+                                        SECONDARY
+                                    }))
+                                    .text_size(px(12.))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .hover(|s| s.text_color(rgb(TEXT)))
+                                    .on_click(cx.listener(move |v, _, _, cx| {
+                                        v.filter = filter;
+                                        v.searching = false;
+                                        v.rebuild(true);
+                                        cx.notify();
+                                    }))
+                                    .child(label)
+                            }),
+                    ),
             )
             .child(
                 line()
                     .id("search")
-                    .w(px(224.))
+                    .w(px(200.))
                     .min_w_0()
-                    .h(px(30.))
-                    .px(px(9.))
+                    .h(px(28.))
+                    .px(px(8.))
                     .gap(px(7.))
                     .rounded(px(5.))
                     .bg(rgb(0x1a1b1e))
                     .cursor_text()
                     .border_1()
-                    .border_color(rgb(if self.searching { BLUE } else { BORDER }))
+                    .border_color(
+                        Hsla::from(rgb(BORDER)).blend(Hsla::from(rgb(BLUE)).opacity(focus)),
+                    )
                     .on_click(cx.listener(|v, _, _, cx| {
                         v.searching = true;
                         v.select_all = false;
@@ -1067,9 +1088,9 @@ impl Raster {
     fn header(&self, columns: &[Column], width: f32, compact: bool, cx: &mut Context<Self>) -> Div {
         let sorted = self.sort;
         line()
-            .h(px(32.))
+            .h(px(28.))
             .flex_none()
-            .px(px(if compact { 12. } else { 22. }))
+            .px(px(if compact { 10. } else { 17. }))
             .bg(rgb(0x191a1d))
             .border_y_1()
             .border_color(rgb(0x2a2b2e))
@@ -1109,8 +1130,9 @@ impl Raster {
         columns: &[Column],
         width: f32,
         compact: bool,
+        window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> Stateful<Div> {
+    ) -> Div {
         let (group_index, child_index) = self.rows[index];
         let group = &self.history.current().unwrap().groups[group_index];
         let child = child_index.map(|j| &group.members[j]);
@@ -1119,7 +1141,7 @@ impl Raster {
             .get(index + 1)
             .is_some_and(|(i, j)| *i == group_index && j.is_some());
         let multi = group.members.len() > 1 && child.is_none();
-        let name = child.map_or(&group.name, |p| &p.name);
+        let name = child.map_or_else(|| group.name(), |p| p.name());
         let usage = child.map_or(group.usage, |p| p.usage);
         let pid = child.unwrap_or(&group.members[0]).pid;
         let selected = self.selected(group, child);
@@ -1135,6 +1157,23 @@ impl Raster {
             spoken.push_str(", selected");
         }
         let key = group.key.clone();
+        let id = child.map_or_else(
+            || ElementId::from(SharedString::new(key.clone())),
+            |p| ElementId::from(("pid", p.pid as usize)),
+        );
+        let animate = self.motion && window.is_window_active() && self.history.selected.is_none();
+        let has_meter = child.is_none() && width >= 108. && self.peak > 0.;
+        let (shift, level) = window.with_id(id.clone(), |window| {
+            let shift = graphics::rank_offset(window, index, animate);
+            let level = if has_meter {
+                let share = self.sort.value(usage).unwrap_or_default() / self.peak;
+                tween(window, "meter", share as f32 * 10., animate)
+            } else {
+                0.
+            };
+            (shift, level)
+        });
+        let height = if compact { 30. } else { 32. };
         let label = line()
             .flex_1()
             .min_w_0()
@@ -1162,11 +1201,11 @@ impl Raster {
             )
             .when(child.is_none(), |d| {
                 d.child(if key.ends_with(".app") && key.starts_with('/') {
-                    self.icons.get(&key, 24., 0)
+                    self.icons.get(&key, 21., 0)
                 } else {
-                    line().size(px(24.)).flex_none().justify_center().child(
+                    line().size(px(21.)).flex_none().justify_center().child(
                         line()
-                            .size(px(19.))
+                            .size(px(17.))
                             .rounded(px(4.))
                             .bg(rgb(0x28292d))
                             .border_1()
@@ -1186,7 +1225,7 @@ impl Raster {
                     } else {
                         FontWeight::MEDIUM
                     })
-                    .child(name.clone()),
+                    .child(name.to_owned()),
             )
             .when(multi || child.is_some(), |d| {
                 d.child(
@@ -1201,14 +1240,18 @@ impl Raster {
                         }),
                 )
             });
-        line()
-            .id(("row", index))
-            .h(px(if compact { 35. } else { 38. }))
+        let content = line()
+            .id(id)
+            .relative()
+            .top(px(shift * height))
+            .opacity(1. - shift.abs() * 0.65)
+            .h_full()
+            .bg(rgb(BG))
             .w_full()
-            .px(px(if compact { 12. } else { 22. }))
+            .px(px(if compact { 10. } else { 17. }))
             .border_b_1()
             .border_color(rgb(0x212225))
-            .text_size(px(if compact { 12. } else { 13. }))
+            .text_size(px(if compact { 12. } else { 12.5 }))
             .when(child.is_some(), |d| d.bg(rgb(0x101113)))
             .when(multi && expanded, |d| d.bg(rgb(0x202126)))
             .hover(|s| s.bg(rgb(0x24262a)))
@@ -1257,39 +1300,24 @@ impl Raster {
                     .h_full()
                     .tooltip(tip(cx, Detail::Cell(index, m)))
                     .text_color(rgb(color))
-                    .when(
-                        active
-                            && width >= 125.
-                            && child.is_none()
-                            && value.is_some()
-                            && self.peak > 0.,
-                        |d| {
-                            let n = (value.unwrap_or_default() / self.peak * 12.).round() as usize;
-                            d.child(line().gap(px(1.)).mr(px(8.)).flex_none().children(
-                                (0..12).map(|i| {
-                                    div().w(px(2.)).h(px(10.)).bg(if i < n {
-                                        rgb(m.color())
-                                    } else {
-                                        rgb(0x303135)
-                                    })
-                                }),
-                            ))
-                        },
-                    )
+                    .when(active && has_meter && value.is_some(), |d| {
+                        d.child(meter(level, m.color()))
+                    })
                     .child(
                         div()
                             .text_right()
-                            .when(active && width >= 125., |d| d.w(px(74.)))
+                            .when(active && has_meter, |d| d.w(px(69.)))
                             .child(text),
                     )
             }))
-            .child(readout(Some(spoken)))
+            .child(readout(Some(spoken)));
+        div().w_full().h(px(height)).child(content)
     }
 
     fn footer(&self, compact: bool) -> Div {
         line()
-            .px(px(if compact { 12. } else { 20. }))
-            .h(px(35.))
+            .px(px(if compact { 10. } else { 16. }))
+            .h(px(29.))
             .flex_none()
             .justify_between()
             .border_t_1()
@@ -1326,7 +1354,7 @@ impl Raster {
                 }
                 d.child(readout(Some(summary))).child(status).child(
                     line()
-                        .gap(px(if compact { 12. } else { 21. }))
+                        .gap(px(if compact { 10. } else { 17. }))
                         .children(details)
                         .when(m.battery >= 0, |d| {
                             d.child(
@@ -1355,6 +1383,7 @@ actions!(raster, [Quit, Close, Hide, Minimize, Find, TogglePause]);
 
 impl Render for Raster {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.motion = !unsafe { graphics::raster_reduce_motion() };
         let w: f32 = window.viewport_size().width.into();
         let compact = w < 700.;
         let narrow = w < 540.;
@@ -1370,10 +1399,10 @@ impl Render for Raster {
         let width = if compact {
             (w * 0.215).clamp(80., 110.)
         } else {
-            (w * 0.151).clamp(102., 185.)
+            (w * 0.153).clamp(105., 175.)
         };
         let mut font = font(".SystemUIFont");
-        font.features = FontFeatures(std::sync::Arc::new(vec![("tnum".into(), 1)]));
+        font.features = FontFeatures(Arc::new(vec![("tnum".into(), 1)]));
         div()
             .size_full()
             .flex()
@@ -1398,9 +1427,9 @@ impl Render for Raster {
             }))
             // A fast drag can go straight from drag start to mouse up.
             .on_drop(cx.listener(Self::scrub))
-            .child(self.title(compact, window.is_fullscreen(), cx))
+            .child(self.title(compact, window, cx))
             .child(self.cards(compact, cx))
-            .child(self.toolbar(narrow, cx))
+            .child(self.toolbar(narrow, window, cx))
             .child(self.header(columns, width, compact, cx))
             .when_some(self.error, |d, error| {
                 d.child(
@@ -1434,20 +1463,27 @@ impl Render for Raster {
                 )
             })
             .when(!self.rows.is_empty(), |d| {
-                d.child(
-                    uniform_list(
-                        "processes",
-                        self.rows.len(),
-                        cx.processor(move |v, range: std::ops::Range<usize>, _, cx| {
-                            range
-                                .map(|i| v.row(i, columns, width, compact, cx))
-                                .collect::<Vec<_>>()
-                        }),
-                    )
-                    .track_scroll(self.scroll.clone())
-                    .min_h_0()
-                    .flex_1(),
+                let list = uniform_list(
+                    "processes",
+                    self.rows.len(),
+                    cx.processor(move |v, range: std::ops::Range<usize>, window, cx| {
+                        range
+                            .map(|i| v.row(i, columns, width, compact, window, cx))
+                            .collect::<Vec<_>>()
+                    }),
                 )
+                .track_scroll(self.scroll.clone())
+                .min_h_0()
+                .flex_1();
+                if self.motion && self.history.selected.is_none() {
+                    d.child(list.with_animation(
+                        ("filter", self.filter as usize),
+                        Animation::new(Duration::from_millis(160)).with_easing(ease_out_quint()),
+                        |list, t| list.opacity(0.5 + 0.5 * t),
+                    ))
+                } else {
+                    d.child(list)
+                }
             })
             .child(self.footer(compact))
             .child(readout(None))
@@ -1496,15 +1532,15 @@ fn main() {
             }
         })
         .detach();
-        let bounds = Bounds::centered(None, size(px(912.), px(738.)), cx);
+        let bounds = Bounds::centered(None, size(px(772.), px(604.)), cx);
         cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
-                window_min_size: Some(size(px(390.), px(500.))),
+                window_min_size: Some(size(px(390.), px(426.))),
                 titlebar: Some(TitlebarOptions {
                     title: Some("Raster".into()),
                     appears_transparent: true,
-                    traffic_light_position: Some(point(px(19.), px(20.))),
+                    traffic_light_position: Some(point(px(16.), px(16.))),
                 }),
                 ..Default::default()
             },
@@ -1547,6 +1583,10 @@ mod tests {
         assert_eq!(history.current().unwrap().timestamp, minute * 2 + 1);
         assert_eq!(history.frames.len(), HISTORY);
         assert_eq!(history.frames[0].timestamp, minute + 2);
+        // A late tick can cross two wall-clock seconds without losing a sample.
+        history.record(frame(minute * 2 + 3));
+        assert_eq!(history.frames.len(), HISTORY);
+        assert_eq!(history.frames[0].timestamp, minute + 3);
         history.record(frame(minute * 4));
         assert_eq!(history.frames.len(), 1);
     }
