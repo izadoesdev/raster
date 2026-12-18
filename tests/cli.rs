@@ -5,7 +5,9 @@ use std::{
 };
 
 fn raster(args: &[&str]) -> Command {
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_raster"));
+    let binary =
+        std::env::var_os("RASTER_TEST_CLI").unwrap_or_else(|| env!("CARGO_BIN_EXE_raster").into());
+    let mut cmd = Command::new(binary);
     cmd.args(args);
     cmd
 }

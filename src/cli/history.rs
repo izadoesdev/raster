@@ -236,6 +236,13 @@ impl Archive {
     }
 
     fn snapshot(&self, q: &Query, now: i64, out: &mut Vec<u8>) -> Result<()> {
+        if !q.reusable() {
+            return Err("Live query".into());
+        }
+        // A local memory or capacity read is a kernel call, even while monitoring a remote.
+        if q.device.is_none() && q.summary_only() && !q.needs(Column::Cpu) {
+            return q.write(&Sample::system(true)?.report(None), None, &[], out);
+        }
         let reading = self
             .0
             .lock()
@@ -243,8 +250,7 @@ impl Archive {
             .reading
             .clone()
             .filter(|r| {
-                q.reusable()
-                    && r.host == host(q.device.as_ref())
+                r.host == host(q.device.as_ref())
                     && (!r.summary || q.summary_only())
                     && (now - 1..=now).contains(&r.current.timestamp)
             })
@@ -417,6 +423,9 @@ fn snapshots_only_reuse_compatible_readings_from_the_same_device() {
     ];
     let system = &["--device", "linux:example", "--fields", "cpu_pct"];
     record(false);
+    let local = query(false, 11, &["--fields", "cores,memory_total_bytes"]).unwrap();
+    assert!(local["system"]["memory_total_bytes"].as_u64().unwrap() > 8192);
+    assert!(query(false, 11, &["--fresh", "--fields", "cores"]).is_err());
     assert_eq!(
         query(true, 12, apps).unwrap()["rows"],
         json!([{"memory_bytes":800,"processes":2}])

@@ -17,7 +17,7 @@ Use **Raster → Check for Updates…** to check manually. Homebrew installation
 
 ## CLI and coding agents
 
-The CLI is available from source. The Homebrew 0.2.2 release predates it. With the [build prerequisites](#build-from-source) installed, run `make cli` in this checkout. It links the same executable into `~/.local/bin`. Keep the checkout and add that directory to your PATH.
+The CLI is available from source. The Homebrew 0.2.2 release predates it. With the [build prerequisites](#build-from-source) installed, run `make cli` in this checkout. It links the bundled CLI into `~/.local/bin`. Keep the checkout and add that directory to your PATH.
 
 ```sh
 raster status
@@ -27,11 +27,11 @@ raster top --device linux:devbox --sort cpu --delta 5
 raster run --json -- cargo test
 ```
 
-Give coding agents the [Raster skill](skills/raster/SKILL.md) or the [CLI guide](CLI.md). The guide is also available with `raster --help`. Commands exit unless you pass `--watch`. The CLI and the app share one executable.
+Give coding agents the [Raster skill](skills/raster/SKILL.md) or the [CLI guide](CLI.md). The guide is also available with `raster --help`. Commands exit unless you pass `--watch`. A [small native client](src/cli/client.c) reads the dashboard without loading the UI frameworks. Other commands run in the main executable.
 
 Use `--fields` for small JSON responses. The two memory examples above need only one reading and skip collecting per-process network traffic. CPU and I/O rates still use two readings. Use `--json` alone for the full report.
 
-Single system, app and process queries automatically use the dashboard's latest reading for that device if its timestamp is in the current or previous second. This also works over SSH without another remote command. When the dashboard is hidden, only basic CPU, memory and core totals can be reused. Otherwise Raster samples live. Use `--fresh` right after starting a workload or when comparing two snapshots.
+Single system, app and process queries automatically use the dashboard's latest reading for that device if its timestamp is in the current or previous second. This also works over SSH without another remote command. When the dashboard is hidden, only basic CPU, memory and core totals can be reused. Otherwise Raster samples live. The running app can read local memory and core counts even while monitoring another device. Use `--fresh` right after starting a workload or when comparing two snapshots.
 
 `raster status --all --fields cpu_pct,memory_bytes` contacts this Mac and every saved SSH target in parallel. It prints one JSON object per device and exits with status 1 if any device failed. Check each line for `error`. Use `raster devices` to list saved targets offline.
 
@@ -111,11 +111,11 @@ open target/Raster.app
 
 The local build stays in `target/`. You can run it alongside a Homebrew installation. Both copies use the same macOS preferences for saved devices.
 
-Run the checks before submitting a change.
+Run the checks before submitting a change. `make test` runs the integration tests through the signed CLI in the app bundle.
 
 ```sh
 cargo fmt --check
-cargo test --release --locked
+make test
 cargo clippy --release --locked --all-targets --no-deps -- -D warnings
 ```
 
