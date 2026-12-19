@@ -1,5 +1,12 @@
 use std::{
-    borrow::Cow, cell::LazyCell, collections::HashMap, mem, path::Path, process::Command, sync::Arc,
+    borrow::Cow,
+    cell::LazyCell,
+    collections::HashMap,
+    fmt::Write,
+    mem,
+    path::Path,
+    process::{Child, Command, Stdio},
+    sync::Arc,
 };
 
 #[repr(C)]
@@ -206,7 +213,8 @@ struct Counters {
     cpu_seconds: f64,
     memory: u64,
     disk: Option<Pair>,
-    network: Option<Pair>,
+    // nettop omits idle processes. Sample::network_ok distinguishes zero from missing.
+    network: Pair,
 }
 
 pub struct Sample {
@@ -233,8 +241,8 @@ fn net_row(line: &str) -> Option<(i32, Pair)> {
     Some((pid, [input, out]))
 }
 
-fn nettop() -> Option<HashMap<i32, Pair>> {
-    let output = Command::new("/usr/bin/nettop")
+fn nettop() -> std::io::Result<Child> {
+    Command::new("/usr/bin/nettop")
         .args([
             "-n",
             "-x",
@@ -246,13 +254,10 @@ fn nettop() -> Option<HashMap<i32, Pair>> {
             "-J",
             "bytes_in,bytes_out",
         ])
-        .output()
-        .ok()?;
-    let text = String::from_utf8_lossy(&output.stdout);
-    if !output.status.success() || !text.starts_with(",bytes_in,bytes_out") {
-        return None;
-    }
-    Some(text.lines().skip(1).filter_map(net_row).collect())
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
 }
 
 fn shared_path(name: &str, known: Option<&Arc<str>>) -> Arc<str> {
@@ -296,15 +301,19 @@ fn native_counters(
     }
     Counters {
         remote_user: None,
+        coalition: if path.is_empty() {
+            None
+        } else {
+            resource_coalition(pid)
+        },
         path,
         executable,
         parent,
-        coalition: resource_coalition(pid),
         start: r.ri_proc_start_abstime,
         cpu_seconds: ticks as f64 * scale,
         memory: r.ri_phys_footprint,
         disk: Some([r.ri_diskio_bytesread, r.ri_diskio_byteswritten]),
-        network: None,
+        network: [0, 0],
     }
 }
 
@@ -357,7 +366,7 @@ fn read_process(line: &str, scale: f64, previous: Option<&Sample>) -> Option<(i3
             memory: rss * 1024,
             cpu_seconds: min.parse::<f64>().ok()? * 60.0 + sec.parse::<f64>().ok()?,
             disk: None,
-            network: None,
+            network: [0, 0],
         },
     ))
 }
@@ -408,19 +417,29 @@ fn processes(
     scale: f64,
     paths: bool,
 ) -> Result<HashMap<i32, Counters>, &'static str> {
-    let mut all = HashMap::with_capacity(previous.map_or(0, |s| s.processes.len()));
-    let mut needed = Vec::new();
-    if let Some(old) = previous
+    let mut all = HashMap::new();
+    let mut needed = String::new();
+    if (previous.is_some() || !paths)
         && let Some(ids) = process_ids()
     {
+        all.reserve(ids.len());
+        let unnamed = (!paths).then(|| Arc::<str>::from(""));
         for pid in ids.into_iter().filter(|pid| *pid > 0) {
-            // Read our own child CPU time at the same point after ps each interval.
-            if pid != std::process::id() as i32
-                && let Some(p) = old.processes.get(&pid).and_then(|p| refresh(pid, p, scale))
-            {
+            let current = if let Some(path) = &unnamed {
+                // PID-only memory queries need ps only for protected processes.
+                rusage(pid).map(|r| native_counters(pid, 0, path.clone(), None, r, scale))
+            } else if pid == std::process::id() as i32 {
+                // Read our own child CPU time at the same point after ps each interval.
+                None
+            } else {
+                previous
+                    .and_then(|s| s.processes.get(&pid))
+                    .and_then(|p| refresh(pid, p, scale))
+            };
+            if let Some(p) = current {
                 all.insert(pid, p);
             } else {
-                needed.push(pid.to_string());
+                write!(needed, "{pid},").unwrap();
             }
         }
         if needed.is_empty() && !all.is_empty() {
@@ -431,7 +450,7 @@ fn processes(
     if needed.is_empty() {
         command.arg("-Aww");
     } else {
-        command.args(["-ww", "-p", &needed.join(",")]);
+        command.args(["-ww", "-p", needed.trim_end_matches(',')]);
     }
     // Asking ps for launch paths roughly doubles the cost of a PID-only snapshot.
     let name = if paths { "comm=" } else { "ucomm=" };
@@ -458,7 +477,7 @@ fn processes(
     if needed.is_empty() {
         Err("Cannot read running processes")
     } else {
-        processes(None, scale, paths)
+        processes(None, scale, true)
     }
 }
 
@@ -550,15 +569,29 @@ impl Sample {
         network: bool,
         paths: bool,
     ) -> Result<Self, &'static str> {
-        self.processes = processes(
+        // Overlap the two system tools and reap nettop even if the process scan fails.
+        let traffic = network.then(nettop).and_then(Result::ok);
+        let rows = processes(
             previous.filter(|s| !s.processes.is_empty()),
             self.machine.seconds_per_tick,
             paths,
-        )?;
-        if network && let Some(traffic) = nettop() {
+        );
+        let output = traffic.map(|child| (child.id() as i32, child.wait_with_output()));
+        self.processes = rows?;
+        let Some((pid, output)) = output else {
+            return Ok(self);
+        };
+        self.processes.remove(&pid);
+        if let Ok(output) = output
+            && output.status.success()
+            && output.stdout.starts_with(b",bytes_in,bytes_out")
+        {
             self.network_ok = true;
-            for (pid, p) in &mut self.processes {
-                p.network = Some(traffic.get(pid).copied().unwrap_or_default());
+            let text = String::from_utf8_lossy(&output.stdout);
+            for (pid, pair) in text.lines().skip(1).filter_map(net_row) {
+                if let Some(p) = self.processes.get_mut(&pid) {
+                    p.network = pair;
+                }
             }
         }
         Ok(self)
@@ -631,7 +664,7 @@ impl Sample {
                 parent: 0,
                 executable: None,
                 coalition: None,
-                network: None,
+                network: [0, 0],
             };
             if processes.insert(pid, process).is_some() {
                 return None;
@@ -655,7 +688,13 @@ impl Sample {
     }
 
     pub fn report(&self, previous: Option<&Self>) -> Report {
-        self.report_by(previous, GroupBy::App)
+        // The dashboard keeps a minute of these immutable reports per device.
+        let mut report = self.report_by(previous, GroupBy::App);
+        report.groups.shrink_to_fit();
+        for g in &mut report.groups {
+            g.members.shrink_to_fit();
+        }
+        report
     }
 
     pub fn report_by(&self, previous: Option<&Self>, by: GroupBy) -> Report {
@@ -663,6 +702,7 @@ impl Sample {
         // Use the sampled machine's clock so transport delays can't distort rates.
         let dt = previous.and_then(|s| self.interval(s)).unwrap_or_default();
         let prev = previous.filter(|_| dt > 0.);
+        let network_ok = self.network_ok && previous.is_none_or(|old| old.network_ok);
         let mut system = Usage {
             memory: m.used,
             ..Default::default()
@@ -743,8 +783,8 @@ impl Sample {
                     if old.is_none_or(|o| o.disk.is_some()) {
                         usage.disk = delta(p.disk, old.and_then(|o| o.disk));
                     }
-                    if prev.network_ok {
-                        usage.network = delta(p.network, old.and_then(|o| o.network));
+                    if network_ok {
+                        usage.network = rate(p.network, old.map_or([0, 0], |o| o.network), dt);
                     }
                 }
             }
@@ -757,7 +797,7 @@ impl Sample {
             system,
             groups,
             count: self.processes.len(),
-            network_ok: self.network_ok && previous.is_none_or(|old| old.network_ok),
+            network_ok,
         }
     }
 }
@@ -835,7 +875,7 @@ mod tests {
             memory: 2000,
             cpu_seconds: 1.,
             disk: Some([10, 15]),
-            network: Some([100, 20]),
+            network: [100, 20],
         };
         let mut machine: Machine = unsafe { mem::zeroed() };
         machine.cores = 4;
@@ -878,6 +918,16 @@ mod tests {
         assert_eq!(app.usage.memory, 6000);
         assert_eq!(app.usage.disk, Some([150, 0]));
         assert_eq!(app.usage.cpu, Some(18.75));
+        assert_eq!(app.usage.network, Some([0, 0]));
+        sample.network_ok = false;
+        assert!(
+            sample
+                .report(Some(&previous))
+                .groups
+                .iter()
+                .all(|g| g.usage.network.is_none())
+        );
+        sample.network_ok = true;
         let mut new_worker = process(2, "/usr/bin/worker");
         new_worker.start = 101;
         sample.processes.insert(6, new_worker);
@@ -984,6 +1034,12 @@ mod tests {
         }
         let second = Sample::collect(Some(&first), false).unwrap();
         let elapsed = cpu_clock() - started;
+        assert!(
+            !second
+                .processes
+                .values()
+                .any(|p| p.parent == pid && base(&p.path) == "nettop")
+        );
         let report = second.report(Some(&first));
         std::hint::black_box(&memory);
         assert!(report.system.memory > 0 && report.system.memory <= report.machine.ram);

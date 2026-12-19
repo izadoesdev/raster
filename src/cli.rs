@@ -4,7 +4,7 @@ pub(crate) mod history;
 use crate::{
     Column, METRICS, Pressure, Report, Sample, Usage,
     remote::{Device, Failure, Sampling},
-    stats::{Group, GroupBy},
+    stats::{Group, GroupBy, Process},
 };
 use serde_json::{Value, json};
 use std::{
@@ -168,13 +168,36 @@ impl From<&Group> for Totals {
     }
 }
 
+// Rank borrowed readings first. Only the winners need names and completeness checks.
+enum Reading<'a> {
+    Group(&'a Group),
+    Process(&'a Process),
+    History(&'a Totals),
+}
+
 struct Row<'a> {
     key: &'a str,
-    name: &'a str,
     pid: Option<i32>,
-    totals: Totals,
+    reading: Reading<'a>,
     score: Option<f64>,
     at: libc::time_t,
+}
+
+impl Row<'_> {
+    fn details(&self, q: &Query) -> (&str, Totals) {
+        match self.reading {
+            Reading::Group(g) => (q.name(g), g.into()),
+            Reading::History(t) => (crate::stats::app_name(self.key), *t),
+            Reading::Process(p) => (
+                p.name(),
+                Totals {
+                    usage: p.usage,
+                    processes: 1,
+                    partial: [false; 4],
+                },
+            ),
+        }
+    }
 }
 
 fn rank(a: &str, x: f64, b: &str, y: f64) -> std::cmp::Ordering {
@@ -576,13 +599,14 @@ impl<'a> Query<'a> {
                 g.key.to_lowercase().contains(&self.search)
             };
         }
-        self.matches_name(self.name(g))
+        self.matches_name(|| self.name(g))
     }
 
-    fn matches_name(&self, name: &str) -> bool {
+    fn matches_name<'n>(&self, name: impl FnOnce() -> &'n str) -> bool {
         if self.search.is_empty() {
             return true;
         }
+        let name = name();
         if self.exact && name.is_ascii() {
             return name.eq_ignore_ascii_case(&self.search);
         }
@@ -648,16 +672,11 @@ impl<'a> Query<'a> {
         if processes {
             // The desktop already measured each member. No need to regroup by PID.
             for p in r.groups.iter().flat_map(|g| &g.members) {
-                if self.matches_name(p.name()) {
+                if self.matches_name(|| p.name()) {
                     rows.push(Row {
                         key: "",
-                        name: p.name(),
                         pid: Some(p.pid),
-                        totals: Totals {
-                            usage: p.usage,
-                            processes: 1,
-                            partial: [false; 4],
-                        },
+                        reading: Reading::Process(p),
                         score: self.sort.value(p.usage),
                         at: r.timestamp,
                     });
@@ -667,9 +686,8 @@ impl<'a> Query<'a> {
             let mut add = |g: &'g Group, score, at| {
                 rows.push(Row {
                     key: &g.key,
-                    name: self.name(g),
                     pid: (self.by == GroupBy::Process).then(|| g.members[0].pid),
-                    totals: g.into(),
+                    reading: Reading::Group(g),
                     score,
                     at,
                 })
@@ -761,9 +779,10 @@ impl<'a> Query<'a> {
                 }
                 let mut data = Vec::with_capacity(rows.len());
                 for g in rows {
-                    let mut row = self.record(g.totals.usage, |put| {
-                        put("name", g.name.into());
-                        put("processes", g.totals.processes.into());
+                    let (name, totals) = g.details(self);
+                    let mut row = self.record(totals.usage, |put| {
+                        put("name", name.into());
+                        put("processes", totals.processes.into());
                         if let Some(pid) = g.pid {
                             put("pid", pid.into());
                         }
@@ -779,7 +798,7 @@ impl<'a> Query<'a> {
                     });
                     let partial: Vec<_> = METRICS
                         .into_iter()
-                        .zip(g.totals.partial)
+                        .zip(totals.partial)
                         .filter(|&(c, missing)| missing && self.needs(c))
                         .map(|(c, _)| c.label().to_lowercase())
                         .collect();
@@ -845,7 +864,8 @@ impl<'a> Query<'a> {
                     "CPU", "MEMORY", "DISK", "NETWORK"
                 )?;
                 for g in rows {
-                    let id = g.pid.map_or(g.totals.processes, |pid| pid as usize);
+                    let (name, totals) = g.details(self);
+                    let id = g.pid.map_or(totals.processes, |pid| pid as usize);
                     if before.is_some() {
                         let (v, unit) = self.sort.format_value(g.score.unwrap(), false);
                         write!(out, "{:>14} ", format!("+{v}{unit}"))?;
@@ -853,8 +873,8 @@ impl<'a> Query<'a> {
                         let time = crate::local_time(g.at).unwrap_or_else(|| g.at.to_string());
                         write!(out, "{time:>8} ")?;
                     }
-                    let [cpu, mem, disk, net] = METRICS.map(|c| fmt(c, g.totals.usage));
-                    let name = g.name.replace(char::is_control, "?");
+                    let [cpu, mem, disk, net] = METRICS.map(|c| fmt(c, totals.usage));
+                    let name = name.replace(char::is_control, "?");
                     writeln!(
                         out,
                         "{id:>6} {cpu:>7} {mem:>10} {disk:>12} {net:>12}  {name}"

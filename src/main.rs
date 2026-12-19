@@ -801,15 +801,20 @@ impl Raster {
             return;
         };
         let (metric, desc) = (self.sort, self.descending);
-        let compare = |left: &str, a, right: &str, b| {
-            let order = match (metric.value(a), metric.value(b)) {
-                (Some(x), Some(y)) => x.total_cmp(&y),
-                (None, Some(_)) => return Ordering::Greater,
-                (Some(_), None) => return Ordering::Less,
-                _ if metric == Column::Name => left.to_lowercase().cmp(&right.to_lowercase()),
-                _ => Ordering::Equal,
-            };
-            (if desc { order.reverse() } else { order }).then_with(|| left.cmp(right))
+        let direction = |order: Ordering| if desc { order.reverse() } else { order };
+        let compare = |a, b| match (metric.value(a), metric.value(b)) {
+            (Some(x), Some(y)) => direction(x.total_cmp(&y)),
+            (None, Some(_)) => Ordering::Greater,
+            (Some(_), None) => Ordering::Less,
+            _ => Ordering::Equal,
+        };
+        let names = |left: &str, right: &str| {
+            if metric == Column::Name {
+                direction(left.to_lowercase().cmp(&right.to_lowercase()))
+                    .then_with(|| left.cmp(right))
+            } else {
+                left.cmp(right)
+            }
         };
         let q = self.query.trim().to_lowercase();
         let pid = q.parse::<i32>().ok().filter(|pid| pid.to_string() == q);
@@ -841,14 +846,17 @@ impl Raster {
         self.rows.sort_unstable_by(|&(i, child), &(j, other)| {
             let (a, b) = (&report.groups[i], &report.groups[j]);
             if i != j {
-                return compare(a.name(), a.usage, b.name(), b.usage)
+                return compare(a.usage, b.usage)
+                    .then_with(|| names(a.name(), b.name()))
                     .then_with(|| a.key.cmp(&b.key));
             }
             let (Some(x), Some(y)) = (child, other) else {
                 return child.cmp(&other);
             };
             let (a, b) = (&a.members[x], &b.members[y]);
-            compare(a.name(), a.usage, b.name(), b.usage).then_with(|| a.pid.cmp(&b.pid))
+            compare(a.usage, b.usage)
+                .then_with(|| names(a.name(), b.name()))
+                .then_with(|| a.pid.cmp(&b.pid))
         });
         if reset_scroll {
             self.cursor = None;

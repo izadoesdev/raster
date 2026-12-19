@@ -151,7 +151,13 @@ impl Motion {
             self.from = target;
             return target;
         }
-        self.value(now)
+        // Stop repainting the table once a rank is within a fraction of a pixel.
+        let value = self.value(now);
+        if (value - target).abs() < 0.005 {
+            target
+        } else {
+            value
+        }
     }
 }
 
@@ -306,5 +312,7 @@ mod tests {
         assert_eq!(m.update(2., true, at(300), 1.), 3.);
         assert_eq!(m.update(4., false, at(310), track), 4.);
         assert_eq!(m.update(4.1, true, at(320), track), 4.1);
+        assert_eq!(m.update(6., true, at(400), 1.), 5.);
+        assert_eq!(m.update(6., true, at(555), 1.), 6.);
     }
 }

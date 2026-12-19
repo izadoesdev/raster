@@ -101,8 +101,7 @@ impl Log {
             && self.times.range(start + 1..).all(|&(_, follows)| follows);
         let mut rows = Vec::new();
         for (key, spans) in &self.apps {
-            let name = crate::stats::app_name(key);
-            if !q.matches_name(name) {
+            if !q.matches_name(|| crate::stats::app_name(key)) {
                 continue;
             }
             // Iterating backwards keeps the earliest reading on ties.
@@ -115,9 +114,8 @@ impl Log {
             if let Some((span, score)) = best {
                 rows.push(Row {
                     key,
-                    name,
                     pid: None,
-                    totals: span.totals,
+                    reading: super::Reading::History(&span.totals),
                     score: Some(score),
                     at: span.first.max(cutoff),
                 });
@@ -210,11 +208,11 @@ impl Archive {
     pub(crate) fn record(&self, device: Option<&Device>, report: Arc<Report>, summary: bool) {
         let mut store = self.0.lock().unwrap();
         let host = host(device);
+        let cutoff = report.timestamp - SECONDS;
+        store
+            .logs
+            .retain(|_, log| log.times.back().is_some_and(|&(t, _)| t >= cutoff));
         if !summary {
-            let cutoff = report.timestamp - SECONDS;
-            store
-                .logs
-                .retain(|_, log| log.times.back().is_some_and(|&(t, _)| t >= cutoff));
             store.logs.entry(host.clone()).or_default().record(&report);
         }
         store.reading = Some(Reading {
@@ -236,18 +234,18 @@ impl Archive {
         if !q.reusable() {
             return Err("Live query".into());
         }
-        // A local memory or capacity read is a kernel call, even while monitoring a remote.
-        if q.device.is_none() && q.summary_only() && !q.needs(Column::Cpu) {
-            return q.write(&Sample::system(true)?.report(None), None, &[], out);
-        }
         let reading = self.0.lock().unwrap().reading.clone();
-        let reading = reading
-            .filter(|r| {
-                r.host == host(q.device.as_ref())
-                    && (!r.summary || q.summary_only())
-                    && (now - 1..=now).contains(&r.report.timestamp)
-            })
-            .ok_or("No matching dashboard sample")?;
+        let Some(reading) = reading.filter(|r| {
+            r.host == host(q.device.as_ref())
+                && (!r.summary || q.summary_only())
+                && (now - 1..=now).contains(&r.report.timestamp)
+        }) else {
+            // Local memory and capacity remain available while monitoring another device.
+            if q.device.is_none() && q.summary_only() && !q.needs(Column::Cpu) {
+                return q.write(&Sample::system(true)?.report(None), None, &[], out);
+            }
+            return Err("No matching dashboard sample".into());
+        };
         if q.top && q.device.is_none() && q.needs(Column::Network) && !reading.report.network_ok {
             return Err("Missing process network counters".into());
         }
@@ -554,4 +552,18 @@ fn snapshots_only_reuse_compatible_readings_from_the_same_device() {
         .is_err()
     );
     assert!(query(true, 11, &["--fields", "name,memory_bytes"]).is_ok());
+    let memory = &["--fields", "memory_bytes"];
+    assert_eq!(
+        query(false, 12, memory).unwrap()["system"]["memory_bytes"],
+        4096
+    );
+    assert_ne!(
+        query(false, 13, memory).unwrap()["system"]["memory_bytes"],
+        4096
+    );
+    // A hidden dashboard collects summaries only. Its five-minute log still expires.
+    for (time, kept) in [(11 + SECONDS, true), (12 + SECONDS, false)] {
+        archive.record(None, sample(time).report(None).into(), true);
+        assert_eq!(archive.0.lock().unwrap().logs.contains_key(&None), kept);
+    }
 }

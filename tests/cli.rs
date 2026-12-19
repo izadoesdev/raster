@@ -300,10 +300,17 @@ fn peak_windows_use_complete_readings_and_reset_after_each_result() {
 
 #[test]
 fn selected_fields_keep_ranking_and_never_include_the_observer() {
-    let observer = raster(&["top", "--fields", "pid,memory_bytes", "--limit", "all"])
-        .stdout(std::process::Stdio::piped())
-        .spawn()
-        .unwrap();
+    let observer = raster(&[
+        "top",
+        "--fresh",
+        "--fields",
+        "pid,memory_bytes",
+        "--limit",
+        "all",
+    ])
+    .stdout(std::process::Stdio::piped())
+    .spawn()
+    .unwrap();
     let pid = observer.id();
     let data = frames(observer.wait_with_output().unwrap());
     let frame = &data[0];
@@ -311,7 +318,13 @@ fn selected_fields_keep_ranking_and_never_include_the_observer() {
     assert_eq!(frame["sort"], "memory");
     assert!(frame.get("system").is_none());
     let rows = frame["rows"].as_array().unwrap();
-    assert!(!rows.is_empty());
+    // Include both launchd (protected RSS) and the test runner (native footprint).
+    for expected in [1, std::process::id()] {
+        assert!(
+            rows.iter()
+                .any(|r| r["pid"] == expected && r["memory_bytes"].as_u64().unwrap() > 0)
+        );
+    }
     assert!(
         rows.windows(2)
             .all(|r| r[0]["memory_bytes"].as_u64() >= r[1]["memory_bytes"].as_u64())
