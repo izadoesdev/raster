@@ -10,7 +10,7 @@ struct MenuProcess {
 }
 
 unsafe extern "C" {
-    fn raster_process_menu(
+    fn raster_process_action(
         name: *const libc::c_char,
         path: *const libc::c_char,
         members: *const MenuProcess,
@@ -18,6 +18,7 @@ unsafe extern "C" {
         expanded: bool,
         selection: bool,
         live: bool,
+        confirm_kill: bool,
         x: f64,
         y: f64,
     ) -> bool;
@@ -73,15 +74,24 @@ pub fn terminal() -> impl IntoElement {
         .child(native_canvas(|x, y, w, h| unsafe { raster_terminal_frame(x, y, w, h) }).size_full())
 }
 
-pub fn process_menu(
+pub enum ProcessAction {
+    Menu(Point<Pixels>),
+    ConfirmKill,
+}
+
+pub fn process_action(
     group: &crate::stats::Group,
     child: Option<usize>,
     expanded: bool,
     processes: Vec<&crate::stats::Process>,
     local: bool,
     live: bool,
-    position: Point<Pixels>,
+    action: ProcessAction,
 ) -> bool {
+    let (position, confirm_kill) = match action {
+        ProcessAction::Menu(position) => (position, false),
+        ProcessAction::ConfirmKill => (Point::default(), true),
+    };
     let Some(first) = processes.first() else {
         return false;
     };
@@ -116,7 +126,7 @@ pub fn process_menu(
     // Remote names and PIDs must never be resolved on this Mac.
     let path = local.then(|| CString::new(path).unwrap_or_default());
     unsafe {
-        raster_process_menu(
+        raster_process_action(
             name.as_ptr(),
             path.as_ref().map_or(std::ptr::null(), |s| s.as_ptr()),
             members.as_ptr(),
@@ -124,6 +134,7 @@ pub fn process_menu(
             expanded,
             selection,
             live,
+            confirm_kill,
             position.x.into(),
             position.y.into(),
         )

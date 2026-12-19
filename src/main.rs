@@ -6,7 +6,7 @@ mod stats;
 mod updates;
 
 use gpui::{prelude::*, *};
-use graphics::{Icons, graph, meter, readout, shadow, tween};
+use graphics::{Icons, ProcessAction, graph, meter, readout, shadow, tween};
 use selection::{Row, Search, Selection, expanded};
 use stats::{Pressure, Report, Sample, Usage};
 use std::{
@@ -898,19 +898,19 @@ impl Raster {
         }
     }
 
-    fn selection_menu(&mut self, position: Point<Pixels>, cx: &mut Context<Self>) {
+    fn selection_action(&mut self, action: ProcessAction, cx: &mut Context<Self>) {
         if let Some(report) = self.history.frames.get(self.history.index())
             && let Some(index) = self.selection.index(report, &self.rows)
         {
-            self.row_menu(report.clone(), index, position, cx);
+            self.row_action(report.clone(), index, action, cx);
         }
     }
 
-    fn row_menu(
+    fn row_action(
         &mut self,
         report: Arc<Report>,
         index: usize,
-        position: Point<Pixels>,
+        action: ProcessAction,
         cx: &mut Context<Self>,
     ) {
         if !self
@@ -924,8 +924,10 @@ impl Raster {
         let Some(&row) = self.rows.get(index) else {
             return;
         };
-        if !self.selection.includes(&report, row, &self.search)
-            || (expanded(&self.rows, index) && !self.selection.contains(&report, row, &self.search))
+        if matches!(action, ProcessAction::Menu(_))
+            && (!self.selection.includes(&report, row, &self.search)
+                || (expanded(&self.rows, index)
+                    && !self.selection.contains(&report, row, &self.search)))
         {
             self.select_row(index, Modifiers::default(), cx);
         }
@@ -941,14 +943,14 @@ impl Raster {
         // Keep the painted row while the live list resorts underneath AppKit's menu.
         cx.spawn(async move |view, cx| {
             let group = &report.groups[i];
-            if graphics::process_menu(
+            if graphics::process_action(
                 group,
                 j,
                 expanded,
                 selection.targets(&report),
                 local,
                 live,
-                position,
+                action,
             ) {
                 let _ = view.update(cx, |v, cx| v.toggle_group(group.key.clone(), expanded, cx));
             }
@@ -1091,6 +1093,12 @@ impl Raster {
         let replace = self.searching && self.select_all;
         if k.modifiers.platform {
             match k.key.as_str() {
+                "backspace" | "delete" if !self.searching && self.selection.len() > 0 => {
+                    if !e.is_held && k.modifiers == Modifiers::command() {
+                        self.selection_action(ProcessAction::ConfirmKill, cx);
+                    }
+                    return;
+                }
                 "a" if self.searching => {
                     self.select_all = true;
                     cx.notify();
@@ -1136,7 +1144,10 @@ impl Raster {
                 }
                 "f10" if k.modifiers.shift && !self.searching => {
                     let size = window.viewport_size();
-                    return self.selection_menu(point(size.width / 2., size.height / 2.), cx);
+                    return self.selection_action(
+                        ProcessAction::Menu(point(size.width / 2., size.height / 2.)),
+                        cx,
+                    );
                 }
                 "enter" => self.searching = false,
                 "up" | "down" => return self.navigate(&k.key, k.modifiers.shift, cx),
@@ -1932,7 +1943,12 @@ impl Raster {
                     let report = report.clone();
                     move |v, e: &MouseDownEvent, _, cx| {
                         if v.rows.get(index) == Some(&(group_index, child_index)) {
-                            v.row_menu(report.clone(), index, e.position, cx);
+                            v.row_action(
+                                report.clone(),
+                                index,
+                                ProcessAction::Menu(e.position),
+                                cx,
+                            );
                         }
                     }
                 }),
@@ -2054,7 +2070,7 @@ impl Raster {
                             .child(if actions { "Actions ▾" } else { "Select all" })
                             .on_click(cx.listener(move |v, e: &ClickEvent, _, cx| {
                                 if actions {
-                                    v.selection_menu(e.position(), cx);
+                                    v.selection_action(ProcessAction::Menu(e.position()), cx);
                                 } else {
                                     v.select_all_rows(cx);
                                 }

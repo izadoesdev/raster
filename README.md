@@ -100,6 +100,8 @@ Right-click a row, Control-click it, or select it with the arrow keys and press 
 - **Several rows** — Command-click to add or remove processes and groups. Shift-click or use Shift with the up and down arrows to extend a range. Right-click a selected row or click **Actions** in the footer. Escape clears the selection.
 - **Search results** — Search for a name or PID, then click **Select all** or press Return and Command-A. While typing, Command-A selects the search text. If only a helper matches, its siblings stay out of the selection.
 
+Press **⌘Delete** to review and kill the selected processes or group. While editing a search, **⌘Delete** clears the query.
+
 **Suspend** pauses execution without freeing memory. A pause icon marks suspended processes and their groups. Choose **Resume** to continue. **Terminate** requests an exit and **Kill** stops execution immediately. Both ask for confirmation because unsaved work can be lost. Check the names and PIDs before confirming a batch.
 
 Controls require a live local reading and a process that macOS lets you control. Raster targets the selected processes once, skips protected processes and checks identity at delivery. Newly launched processes stay out of an existing selection. Historical readings, remote devices and Macs without identity-checked signals remain read-only.
