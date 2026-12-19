@@ -40,6 +40,8 @@ Each request checks the current dashboard or recorded history. A missing reading
 
 Use `--fields` for small JSON responses. The two memory examples above need only one reading and skip collecting per-process network traffic. CPU and I/O rates still use two readings. Use `--json` alone for the full report.
 
+On macOS 26 Raster reads per-process traffic from the kernel's [network statistics interface](https://github.com/apple-oss-distributions/xnu/blob/main/bsd/net/ntstat.h). This interface is private. Other versions, denied access, incomplete reads and unfamiliar record layouts use `nettop` instead. Both paths exclude loopback traffic.
+
 Single system, app and process queries automatically use the dashboard's latest reading for that device if its timestamp is in the current or previous second. This also works over SSH without another remote command. When the dashboard is hidden, only basic CPU, memory and core totals can be reused. Otherwise Raster samples live. The running app can read local memory and core counts even while monitoring another device. Use `--fresh` right after starting a workload or when comparing two snapshots.
 
 `raster status --all --fields cpu_pct,memory_bytes` contacts this Mac and every saved SSH target in parallel. It prints one JSON object per device and exits with status 1 if any device failed. Check each line for `error`. Use `raster devices` to list saved targets offline.
@@ -105,7 +107,9 @@ Press **⌘D** to switch devices and **⌘J** to switch between the terminal and
 
 Raster uses the system SSH client and streams a [Python](src/linux.py) or [PowerShell](src/windows.ps1) collector over standard input. No service installation is required. Remote network usage is device-wide. Windows disk usage is also device-wide.
 
-A live Linux snapshot can use your existing OpenSSH control socket. Raster never starts a shared SSH connection. Interactive terminals and monitoring streams keep their own connections. Live Linux snapshots use a 400 ms interval for CPU and I/O. Streams keep the one-second process and three-second system intervals.
+A live Linux snapshot can use your existing OpenSSH control socket. Raster never starts a shared SSH connection. Interactive terminals and monitoring streams keep their own connections. Linux snapshots that request only RAM and swap read `/proc/meminfo` directly. Remote collectors skip disk and network scans when the requested fields and sort order allow it.
+
+CPU and I/O snapshots take two readings, 400 ms apart on Linux and one second apart on Windows. Remote streams keep the one-second process and three-second system intervals.
 
 ## Build from source
 

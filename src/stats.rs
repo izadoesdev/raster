@@ -33,6 +33,11 @@ pub struct Machine {
 
 unsafe extern "C" {
     fn raster_machine(machine: *mut Machine, summary: bool) -> bool;
+    fn raster_traffic(
+        interfaces: u64,
+        context: *mut std::ffi::c_void,
+        record: extern "C" fn(*mut std::ffi::c_void, i32, u64, u64),
+    ) -> bool;
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -213,7 +218,7 @@ struct Counters {
     cpu_seconds: f64,
     memory: u64,
     disk: Option<Pair>,
-    // nettop omits idle processes. Sample::network_ok distinguishes zero from missing.
+    // Idle processes can be absent. Sample::network_ok distinguishes zero from missing.
     network: Pair,
 }
 
@@ -239,6 +244,21 @@ fn net_row(line: &str) -> Option<(i32, Pair)> {
     let input = cols.next()?.parse().ok()?;
     let pid = cols.next()?.rsplit_once('.')?.1.parse().ok()?;
     Some((pid, [input, out]))
+}
+
+// Matches nettop -t external (cellular, Wi-Fi, wired and companion link).
+const EXTERNAL: u64 = 0x21c;
+
+fn traffic(interfaces: u64) -> Option<HashMap<i32, Pair>> {
+    extern "C" fn add(context: *mut std::ffi::c_void, pid: i32, rx: u64, tx: u64) {
+        // The callback runs synchronously and never retains the map.
+        let totals = unsafe { &mut *context.cast::<HashMap<i32, Pair>>() };
+        let pair = totals.entry(pid).or_default();
+        pair[0] = pair[0].saturating_add(rx);
+        pair[1] = pair[1].saturating_add(tx);
+    }
+    let mut totals = HashMap::new();
+    unsafe { raster_traffic(interfaces, (&raw mut totals).cast(), add) }.then_some(totals)
 }
 
 fn nettop() -> std::io::Result<Child> {
@@ -521,13 +541,44 @@ impl Sample {
         if !unsafe { raster_machine(&mut machine, summary) } || machine.cores < 1 {
             return Err("Cannot read hardware counters");
         }
-        let timestamp = unsafe { libc::time(std::ptr::null_mut()) };
-        Ok(Self {
-            timestamp,
+        Ok(Self::system_only(machine))
+    }
+
+    fn system_only(machine: Machine) -> Self {
+        Self {
+            timestamp: unsafe { libc::time(std::ptr::null_mut()) },
             machine,
             processes: HashMap::new(),
             network_ok: false,
-        })
+        }
+    }
+
+    // A single projected memory read never feeds a rate calculation or dashboard.
+    pub fn linux_memory(data: &[u8]) -> Option<Self> {
+        let text = std::str::from_utf8(data).ok()?.strip_suffix('\n')?;
+        let (mut total, mut available, mut swap, mut free) = (None, None, None, None);
+        for line in text.lines() {
+            let mut fields = line.split_ascii_whitespace();
+            let slot = match fields.next()? {
+                "MemTotal:" => &mut total,
+                "MemAvailable:" => &mut available,
+                "SwapTotal:" => &mut swap,
+                "SwapFree:" => &mut free,
+                _ => continue,
+            };
+            let bytes = fields.next()?.parse::<u64>().ok()?.checked_mul(1024)?;
+            if fields.next()? != "kB" || fields.next().is_some() || slot.replace(bytes).is_some() {
+                return None;
+            }
+        }
+        let mut m: Machine = unsafe { mem::zeroed() };
+        m.ram = total.filter(|&n| n > 0)?;
+        m.used = m.ram.checked_sub(available?)?;
+        m.swap = match (swap, free) {
+            (Some(total), Some(free)) => total.checked_sub(free)?,
+            _ => u64::MAX,
+        };
+        Some(Self::system_only(m))
     }
 
     pub fn collect(previous: Option<&Self>, summary: bool) -> Result<Self, &'static str> {
@@ -569,26 +620,30 @@ impl Sample {
         network: bool,
         paths: bool,
     ) -> Result<Self, &'static str> {
-        // Overlap the two system tools and reap nettop even if the process scan fails.
-        let traffic = network.then(nettop).and_then(Result::ok);
+        let mut totals = network.then(|| traffic(EXTERNAL)).flatten();
+        let fallback = (network && totals.is_none())
+            .then(nettop)
+            .and_then(Result::ok);
         let rows = processes(
             previous.filter(|s| !s.processes.is_empty()),
             self.machine.seconds_per_tick,
             paths,
         );
-        let output = traffic.map(|child| (child.id() as i32, child.wait_with_output()));
+        let output = fallback.map(|child| (child.id() as i32, child.wait_with_output()));
         self.processes = rows?;
-        let Some((pid, output)) = output else {
-            return Ok(self);
-        };
-        self.processes.remove(&pid);
-        if let Ok(output) = output
-            && output.status.success()
-            && output.stdout.starts_with(b",bytes_in,bytes_out")
-        {
+        if let Some((pid, output)) = output {
+            self.processes.remove(&pid);
+            if let Ok(output) = output
+                && output.status.success()
+                && output.stdout.starts_with(b",bytes_in,bytes_out")
+            {
+                let text = String::from_utf8_lossy(&output.stdout);
+                totals = Some(text.lines().skip(1).filter_map(net_row).collect());
+            }
+        }
+        if let Some(totals) = totals {
             self.network_ok = true;
-            let text = String::from_utf8_lossy(&output.stdout);
-            for (pid, pair) in text.lines().skip(1).filter_map(net_row) {
+            for (pid, pair) in totals {
                 if let Some(p) = self.processes.get_mut(&pid) {
                     p.network = pair;
                 }
@@ -808,6 +863,27 @@ mod tests {
     use std::time::Instant;
 
     #[test]
+    fn memory_snapshots_validate_units_and_bounds() {
+        let read = |s: &str| Sample::linux_memory(s.as_bytes()).map(|s| s.report(None));
+        let ram = "MemTotal: 8192 kB\nMemFree: 120 kB\nMemAvailable: 2048 kB\n";
+        let report = read(&format!("{ram}SwapTotal: 640 kB\nSwapFree: 256 kB\n")).unwrap();
+        assert_eq!(report.machine.ram, 8192 * 1024);
+        assert_eq!(report.system.memory, 6144 * 1024);
+        assert_eq!(report.machine.swap, 384 * 1024);
+        assert_eq!(read(ram).unwrap().machine.swap, u64::MAX);
+        for invalid in [
+            ram.trim_end().to_owned(),
+            ram.replace("kB", "B"),
+            ram.replace("2048", "8193"),
+            ram.replace("8192", "18446744073709551615"),
+            format!("{ram}MemTotal: 1 kB\n"),
+            format!("{ram}SwapTotal: 0 kB\nSwapFree: 1 kB\n"),
+        ] {
+            assert!(read(&invalid).is_none());
+        }
+    }
+
+    #[test]
     fn remote_rates_follow_the_host_clock_and_process_lifetime() {
         let mut frame = serde_json::json!({
             "uptime": 13.25, "cores": 2, "ram": 8192, "used": 4150,
@@ -850,6 +926,28 @@ mod tests {
         assert!(parse(&frame).unwrap().report(None).groups.is_empty());
         frame["cores"] = 0.into();
         assert!(parse(&frame).is_none());
+    }
+
+    #[test]
+    fn native_traffic_counts_multiple_pages_and_excludes_loopback() {
+        use std::net::UdpSocket;
+        let pid = std::process::id() as i32;
+        let Some(before) = traffic(2) else { return }; // Only macOS 26 has a verified layout.
+        let socket = || UdpSocket::bind("127.0.0.1:0").unwrap();
+        let server = socket();
+        server
+            .set_read_timeout(Some(std::time::Duration::from_secs(1)))
+            .unwrap();
+        let senders: Vec<_> = (0..110).map(|_| socket()).collect();
+        for sender in &senders {
+            sender.connect(server.local_addr().unwrap()).unwrap();
+            sender.send(&[1; 128]).unwrap();
+            assert_eq!(server.recv(&mut [0; 128]).unwrap(), 128);
+        }
+        let bytes = senders.len() as u64 * 128;
+        let start = before.get(&pid).copied().unwrap_or_default();
+        assert_eq!(traffic(2).unwrap()[&pid], start.map(|n| n + bytes));
+        assert!(!traffic(EXTERNAL).unwrap().contains_key(&pid));
     }
 
     #[test]

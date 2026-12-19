@@ -7,6 +7,9 @@ TICKS = os.sysconf("SC_CLK_TCK")
 PAGE = os.sysconf("SC_PAGE_SIZE")
 LOGIN_UID = os.getuid()
 ONCE = "--once" in sys.argv
+PROCESS_IO = not ONCE and "--no-process-io" not in sys.argv
+DISK = not ONCE and "--no-disk" not in sys.argv
+NETWORK = not ONCE and "--no-network" not in sys.argv
 
 
 def read(path):
@@ -21,10 +24,10 @@ def processes():
             continue
         path = "/proc/" + pid
         try:
-            with open(path + "/stat", encoding="utf-8", errors="replace") as f:
+            with open(path + "/stat", "rb", buffering=0) as f:
                 uid = os.fstat(f.fileno()).st_uid
                 # comm may contain spaces, newlines and closing parentheses.
-                name, _, rest = f.read().partition("(")[2].rpartition(")")
+                name, _, rest = f.read().partition(b"(")[2].rpartition(b")")
             fields = rest.split(None, 22)  # fields 3 (state) through 24 (RSS)
             cpu = (int(fields[11]) + int(fields[12])) / TICKS
             start = int(fields[19])
@@ -32,14 +35,14 @@ def processes():
         except (OSError, ValueError, IndexError):
             continue  # Process exited or is hidden by procfs.
         disk = None
-        if not ONCE:
+        if PROCESS_IO:
             try:
                 io = dict(line.split() for line in read(path + "/io").splitlines())
                 disk = [int(io["read_bytes:"]), int(io["write_bytes:"])]
             except (OSError, KeyError, ValueError):
                 pass
         # Kernel workers use slashes within their names, e.g. kworker/0:1.
-        name = " ".join(name.replace("/", "∕").split()) or pid
+        name = " ".join(name.decode("utf-8", "replace").replace("/", "∕").split()) or pid
         # Lima can mirror a Mac login below the usual Linux UID range.
         user = 1000 <= uid <= 60000 or (uid == LOGIN_UID and uid != 0)
         yield [int(pid), name, start, cpu, rss, disk, user]
@@ -93,8 +96,8 @@ def sample(summary=False):
     return dict(
         uptime=uptime, cores=os.cpu_count(), ram=mem["MemTotal:"],
         used=mem["MemTotal:"] - mem["MemAvailable:"], swap=swap, free=free,
-        cpu=[sum(ticks) - idle, idle], disk=None if ONCE else disk_totals(),
-        network=None if ONCE else network_totals(), processes=[] if summary else list(processes()),
+        cpu=[sum(ticks) - idle, idle], disk=disk_totals() if DISK else None,
+        network=network_totals() if NETWORK else None, processes=[] if summary else list(processes()),
     )
 
 

@@ -5,7 +5,10 @@
 #import <mach/mach_time.h>
 #import <net/if.h>
 #import <net/route.h>
+#import <sys/ioctl.h>
+#import <sys/kern_control.h>
 #import <sys/mount.h>
+#import <sys/sys_domain.h>
 #import <sys/sysctl.h>
 
 // The same layout as Machine in stats.rs. Rates are computed from successive totals.
@@ -80,6 +83,79 @@ static void network(Machine *m) {
         }
         p += msg->ifm_msglen;
     }
+}
+
+// Private XNU bsd/net/ntstat.h revision 9. Reject unfamiliar layouts and let nettop sample instead.
+enum { StatAddAll = 1002, StatGetUpdate = 1007, StatSourceUpdate = 10006, StatContinuation = 2 };
+typedef struct { uint64_t context; uint32_t type; uint16_t length, flags; } StatHeader;
+typedef struct { StatHeader h; uint64_t filter, events; uint32_t provider, pid; uuid_t uuid; } StatAdd;
+typedef struct { StatHeader h; uint64_t source; } StatQuery;
+typedef struct {
+    StatHeader h;
+    uint64_t source, events, rxPackets, rx, txPackets, tx, other[10];
+    uint32_t provider, reserved;
+} StatUpdate;
+_Static_assert(sizeof(StatUpdate) == 152, "Unexpected network statistics layout");
+typedef void (*Traffic)(void *, int32_t, uint64_t, uint64_t);
+
+static bool trafficRequest(int fd, const StatHeader *request, void *context, Traffic record) {
+    // Responses are queued synchronously. A missing end marker invalidates the whole sample.
+    uint8_t packet[8192];
+    bool sendRequest = true;
+    for (int i = 0; i < 4096; i++) {
+        if (sendRequest && send(fd, request, request->length, MSG_DONTWAIT) != request->length) return false;
+        sendRequest = false;
+        ssize_t n = recv(fd, packet, sizeof packet, MSG_DONTWAIT);
+        if (n <= 0 || n >= (ssize_t)sizeof packet) return false;
+        for (size_t pos = 0; pos < (size_t)n;) {
+            StatHeader h;
+            if (n - pos < sizeof h) return false;
+            memcpy(&h, packet + pos, sizeof h);
+            if (h.length < sizeof h || h.length > n - pos) return false;
+            if (h.type == 0 && h.context == request->context) {
+                if (pos + h.length != (size_t)n || (h.flags & ~StatContinuation)) return false;
+                if (!h.flags) return true;
+                sendRequest = true; // Continuation uses the same context.
+                break;
+            }
+            // Only accept solicited updates. A closing socket can also send a final copy.
+            StatUpdate u;
+            if (request->type != StatGetUpdate || h.type != StatSourceUpdate || h.flags || h.length < sizeof u) return false;
+            memcpy(&u, packet + pos, sizeof u);
+            bool udp = u.provider == 4 || u.provider == 5;
+            if (!udp && u.provider != 2 && u.provider != 3 && u.provider != 8) return false;
+            if (h.length != (udp ? 432 : 496)) return false;
+            int32_t pid;
+            memcpy(&pid, packet + pos + sizeof u + (udp ? 128 : 116), sizeof pid);
+            if (pid > 0) record(context, pid, u.rx, u.tx);
+            pos += h.length;
+        }
+    }
+    return false;
+}
+
+bool raster_traffic(uint64_t interfaces, void *context, Traffic record) {
+    if (NSProcessInfo.processInfo.operatingSystemVersion.majorVersion != 26) return false;
+    int fd = socket(PF_SYSTEM, SOCK_DGRAM, SYSPROTO_CONTROL);
+    if (fd < 0) return false;
+    struct ctl_info info = {.ctl_name = "com.apple.network.statistics"};
+    bool ok = !fcntl(fd, F_SETFD, FD_CLOEXEC) && !ioctl(fd, CTLIOCGINFO, &info);
+    struct sockaddr_ctl addr = {.sc_len = sizeof addr, .sc_family = AF_SYSTEM,
+                                .ss_sysaddr = AF_SYS_CONTROL, .sc_id = info.ctl_id};
+    // The default 8 KiB queue can silently drop records within a single 100-source page.
+    int room = 512 * 1024;
+    ok = ok && !connect(fd, (struct sockaddr *)&addr, sizeof addr)
+            && !setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &room, sizeof room);
+    const int providers[] = {2, 3, 4, 5, 8}; // Kernel and userland TCP/UDP, then QUIC.
+    for (size_t i = 0; ok && i < sizeof providers / sizeof *providers; i++) {
+        StatAdd add = {.h = {providers[i], StatAddAll, sizeof add, 0}, .provider = providers[i],
+                       .filter = interfaces | 0x100000}; // Suppress source-added notifications.
+        ok = trafficRequest(fd, &add.h, context, record);
+    }
+    StatQuery query = {.h = {9, StatGetUpdate, sizeof query, 1 | StatContinuation}, .source = UINT64_MAX};
+    ok = ok && trafficRequest(fd, &query.h, context, record);
+    close(fd);
+    return ok;
 }
 
 // Concurrent monitors can receive identical cached HOST_CPU_LOAD_INFO samples.

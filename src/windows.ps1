@@ -3,9 +3,9 @@
     $out = [IO.StreamWriter]::new([Console]::OpenStandardOutput(), [Text.UTF8Encoding]::new($false))
     $out.AutoFlush = $true
     $drive = [IO.DriveInfo]::new("$env:SystemDrive\")
-    $interval = if ($summary) { 3000 } else { 1000 }
+    $interval = if ($summary -and $samples -eq 0) { 3000 } else { 1000 }
     $clock = [Diagnostics.Stopwatch]::StartNew()
-    while ($true) {
+    for ($sample = 1; ; $sample++) {
         $start = $clock.ElapsedMilliseconds
         $os = Get-CimInstance Win32_OperatingSystem -Property LastBootUpTime, TotalVisibleMemorySize,
             FreePhysicalMemory, SizeStoredInPagingFiles, FreeSpaceInPagingFiles
@@ -13,18 +13,25 @@
             Timestamp_Sys100NS
         # This raw counter measures idle time despite its name (PERF_100NSEC_TIMER_INV).
         $idle = $cpu.PercentProcessorTime
-        $disk = Get-CimInstance Win32_PerfRawData_PerfDisk_PhysicalDisk -Filter "Name='_Total'" -Property DiskReadBytesPerSec,
-            DiskWriteBytesPerSec -ErrorAction SilentlyContinue
-        $network = try {
-            $rx = $tx = 0L
-            foreach ($nic in [Net.NetworkInformation.NetworkInterface]::GetAllNetworkInterfaces()) {
-                if ($nic.OperationalStatus -ne 'Up' -or $nic.NetworkInterfaceType -in 'Loopback', 'Tunnel') { continue }
-                $stats = $nic.GetIPStatistics()
-                $rx += $stats.BytesReceived
-                $tx += $stats.BytesSent
+        $disk = if ($readDisk) {
+            $io = Get-CimInstance Win32_PerfRawData_PerfDisk_PhysicalDisk -Filter "Name='_Total'" -Property DiskReadBytesPerSec,
+                DiskWriteBytesPerSec -ErrorAction SilentlyContinue
+            if ($null -ne $io.DiskReadBytesPerSec -and $null -ne $io.DiskWriteBytesPerSec) {
+                $io.DiskReadBytesPerSec, $io.DiskWriteBytesPerSec
             }
-            $rx, $tx
-        } catch { $null }
+        }
+        $network = if ($readNetwork) {
+            try {
+                $rx = $tx = 0L
+                foreach ($nic in [Net.NetworkInformation.NetworkInterface]::GetAllNetworkInterfaces()) {
+                    if ($nic.OperationalStatus -ne 'Up' -or $nic.NetworkInterfaceType -in 'Loopback', 'Tunnel') { continue }
+                    $stats = $nic.GetIPStatistics()
+                    $rx += $stats.BytesReceived
+                    $tx += $stats.BytesSent
+                }
+                $rx, $tx
+            } catch { $null }
+        }
         $processes = if (!$summary) {
             Get-CimInstance Win32_Process -Property ProcessId, Name, CreationDate, UserModeTime,
                 KernelModeTime, WorkingSetSize, SessionId
@@ -37,7 +44,7 @@
             swap = if ($null -ne $os.FreeSpaceInPagingFiles) { ($os.SizeStoredInPagingFiles - $os.FreeSpaceInPagingFiles) * 1KB }
             free = if ($drive.IsReady) { $drive.AvailableFreeSpace }
             cpu = @(($cpu.Timestamp_Sys100NS - $idle), $idle)
-            disk = if ($disk) { $disk.DiskReadBytesPerSec, $disk.DiskWriteBytesPerSec }
+            disk = $disk
             network = $network
             processes = @(foreach ($p in $processes) {
                 if (!$p.ProcessId -or $p.ProcessId -eq $PID -or !$p.Name -or !$p.CreationDate -or $null -eq $p.KernelModeTime -or
@@ -48,6 +55,7 @@
             })
         }
         $out.WriteLine((ConvertTo-Json -InputObject $frame -Compress -Depth 4))
+        if ($sample -eq $samples) { break }
         $delay = $interval - ($clock.ElapsedMilliseconds - $start)
         if ($delay -gt 0) { Start-Sleep -Milliseconds $delay }
     }

@@ -25,11 +25,33 @@ pub enum OnSwitch {
     Tmux,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum Sampling {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mode {
     Stream,
     Once,
     Rates,
+    Meminfo,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Sampling {
+    pub mode: Mode,
+    pub summary: bool,
+    pub disk: bool,
+    pub network: bool,
+    pub process_io: bool,
+}
+
+impl Sampling {
+    pub fn dashboard(summary: bool) -> Self {
+        Self {
+            mode: Mode::Stream,
+            summary,
+            disk: !summary,
+            network: !summary,
+            process_io: !summary,
+        }
+    }
 }
 
 // Parse a destination, never a command line. Let OpenSSH resolve aliases and keys.
@@ -132,7 +154,7 @@ pub fn choose(current: Option<&Device>, add: bool) -> Option<(Option<Device>, bo
 }
 
 pub struct Session {
-    summary: bool,
+    sampling: Sampling,
     child: Child,
     output: BufReader<ChildStdout>,
     frame: Vec<u8>,
@@ -251,28 +273,57 @@ impl Device {
         true
     }
 
-    async fn connect(&self, summary: bool, mode: Sampling) -> Result<Session, Failure> {
+    async fn connect(&self, sampling: Sampling) -> Result<Session, Failure> {
+        let Sampling {
+            mode,
+            summary,
+            disk,
+            network,
+            process_io,
+        } = sampling;
         let mut ssh = self
-            .ssh(false, !self.windows && mode != Sampling::Stream)
+            .ssh(false, !self.windows && mode != Mode::Stream)
             .ok_or(Stop("Invalid SSH address"))?;
         let powershell;
         let source = if self.windows {
             // PowerShell's stdin parser needs a blank line after the script block.
             ssh.arg("powershell.exe -NoLogo -NoProfile -NonInteractive -Command -");
-            powershell = format!("$summary = ${summary}\n{}\n", include_str!("windows.ps1"));
-            powershell.as_str()
-        } else {
-            let summary = if summary { " --summary" } else { "" };
-            let mode = match mode {
-                Sampling::Stream => "",
-                Sampling::Once => " --once",
-                Sampling::Rates => " --rates",
+            let samples = match mode {
+                Mode::Stream => 0,
+                Mode::Rates => 2,
+                _ => 1,
             };
-            ssh.arg(format!("python3 -Su -{summary}{mode}"));
+            powershell = format!(
+                "$summary = ${summary}\n$samples = {samples}\n$readDisk = ${disk}\n$readNetwork = ${network}\n{}\n",
+                include_str!("windows.ps1")
+            );
+            powershell.as_str()
+        } else if mode == Mode::Meminfo {
+            ssh.arg("cat /proc/meminfo");
+            ""
+        } else {
+            let mut command = String::from("python3 -Su -");
+            for (enabled, flag) in [
+                (summary, " --summary"),
+                (mode == Mode::Once, " --once"),
+                (mode == Mode::Rates, " --rates"),
+                (!disk, " --no-disk"),
+                (!network, " --no-network"),
+                (!process_io, " --no-process-io"),
+            ] {
+                if enabled {
+                    command.push_str(flag);
+                }
+            }
+            ssh.arg(command);
             include_str!("linux.py")
         };
         let mut child = ssh
-            .stdin(Stdio::piped())
+            .stdin(if source.is_empty() {
+                Stdio::null()
+            } else {
+                Stdio::piped()
+            })
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true)
@@ -280,15 +331,15 @@ impl Device {
             .map_err(|_| Stop("Cannot start SSH"))?;
         let output = BufReader::new(child.stdout.take().unwrap());
         let mut session = Session {
-            summary,
+            sampling,
             child,
             output,
             frame: Vec::new(),
         };
-        let mut input = session.child.stdin.take().unwrap();
-        let sent = input.write_all(source.as_bytes()).await;
-        drop(input);
-        if sent.is_err() {
+        if let Some(mut input) = session.child.stdin.take()
+            && input.write_all(source.as_bytes()).await.is_err()
+        {
+            drop(input);
             return Err(session.reason().await);
         }
         Ok(session)
@@ -297,14 +348,13 @@ impl Device {
     pub async fn sample(
         &self,
         session: Option<Session>,
-        summary: bool,
-        mode: Sampling,
+        sampling: Sampling,
     ) -> Result<(Option<Session>, Sample), Failure> {
         future::or(
             async {
-                let mut stream = match session.filter(|s| s.summary == summary) {
+                let mut stream = match session.filter(|s| s.sampling == sampling) {
                     Some(stream) => stream,
-                    None => self.connect(summary, mode).await?,
+                    None => self.connect(sampling).await?,
                 };
                 let reading = stream.read().await?;
                 Ok((Some(stream), reading))
@@ -345,6 +395,21 @@ impl Session {
 
     async fn read(&mut self) -> Result<Sample, Failure> {
         self.frame.clear();
+        if self.sampling.mode == Mode::Meminfo {
+            (&mut self.output)
+                .take(65537)
+                .read_to_end(&mut self.frame)
+                .await
+                .map_err(|_| Retry("Cannot read SSH output"))?;
+            if self.frame.len() > 65536 {
+                return Err(Stop("Oversized memory reading"));
+            }
+            if !self.child.status().await.is_ok_and(|s| s.success()) {
+                return Err(self.reason().await);
+            }
+            return Sample::linux_memory(&self.frame)
+                .ok_or(Stop("Invalid reading. Check the device OS"));
+        }
         // Bound malformed or unterminated input from the other machine.
         (&mut self.output)
             .take(4 * 1024 * 1024)

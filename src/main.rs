@@ -598,7 +598,7 @@ impl Raster {
                     .spawn(async move {
                         let (connection, current) = match host {
                             Some(host) => {
-                                host.sample(connection, summary, remote::Sampling::Stream)
+                                host.sample(connection, remote::Sampling::dashboard(summary))
                                     .await?
                             }
                             None => (

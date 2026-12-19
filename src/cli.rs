@@ -3,7 +3,7 @@ pub(crate) mod history;
 
 use crate::{
     Column, METRICS, Pressure, Report, Sample, Usage,
-    remote::{Device, Failure, Sampling},
+    remote::{Device, Failure, Mode, Sampling},
     stats::{Group, GroupBy, Process},
 };
 use serde_json::{Value, json};
@@ -480,16 +480,33 @@ impl<'a> Query<'a> {
     }
 
     async fn sample(&self, out: &mut dyn Write) -> Result<()> {
+        let disk = self.needs(Column::Disk);
         let network = self.needs(Column::Network);
-        let rates = network || self.needs(Column::Disk) || self.needs(Column::Cpu);
+        let rates = network || disk || self.needs(Column::Cpu);
+        let system = !self.top || self.fields.is_empty();
         let mode = if !self.snapshot() {
-            Sampling::Stream
+            Mode::Stream
         } else if rates {
-            Sampling::Rates
+            Mode::Rates
+        } else if !self.top
+            && self.device.as_ref().is_some_and(|d| !d.windows)
+            && self
+                .fields
+                .iter()
+                .all(|f| matches!(*f, "memory_bytes" | "memory_total_bytes" | "swap_bytes"))
+        {
+            Mode::Meminfo
         } else {
-            Sampling::Once
+            Mode::Once
         };
-        if mode == Sampling::Once
+        let sampling = Sampling {
+            mode,
+            summary: !self.top,
+            disk: system && disk,
+            network: system && network,
+            process_io: self.top && disk,
+        };
+        if mode == Mode::Once
             && self.by == GroupBy::Project
             && let Some(report) = Sample::project_memory()
         {
@@ -504,7 +521,7 @@ impl<'a> Query<'a> {
         let mut peaks = Vec::new();
         let mut readings = 0;
         let mut emitted = 0;
-        let paths = mode != Sampling::Once
+        let paths = mode != Mode::Once
             || self.by != GroupBy::Process
             || !self.search.is_empty()
             || self.fields.contains(&"name");
@@ -513,12 +530,13 @@ impl<'a> Query<'a> {
                 return Ok(());
             }
             let current = if let Some(device) = &self.device {
-                let (next, sample) = device
-                    .sample(session.take(), !self.top, mode)
-                    .await
-                    .map_err(|e| match e {
-                        Failure::Retry(s) | Failure::Stop(s) => s,
-                    })?;
+                let (next, sample) =
+                    device
+                        .sample(session.take(), sampling)
+                        .await
+                        .map_err(|e| match e {
+                            Failure::Retry(s) | Failure::Stop(s) => s,
+                        })?;
                 session = next;
                 sample
             } else {

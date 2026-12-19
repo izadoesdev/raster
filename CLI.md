@@ -30,9 +30,9 @@ from the current or previous Unix second. This includes --count 1. Add
 --fresh to measure after launch. Missing or stale data triggers a live read.
 Projects, --all, --peak, --delta and streams always sample live.
 
-CPU and I/O need two samples. Live Mac and Linux snapshots start ~400 ms
-apart. Streams repeat every second except remote status (~3 seconds).
-Windows snapshots use the remote stream interval.
+CPU and I/O need two samples. Live snapshots start ~400 ms apart on Mac and
+Linux, and ~1 second apart on Windows. Streams repeat every second except
+remote status (~3 seconds).
 
 ## Repeated dashboard reads
 
