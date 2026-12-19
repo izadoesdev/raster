@@ -2311,6 +2311,7 @@ actions!(
     raster,
     [
         Quit,
+        Settings,
         CheckUpdates,
         Shortcuts,
         Close,
@@ -2364,7 +2365,6 @@ impl Render for Raster {
             .text_size(px(13.))
             .whitespace_nowrap()
             .track_focus(&self.focus)
-            .on_action(|_: &Close, _, cx| cx.hide())
             .on_action(cx.listener(|v, _: &Find, _, cx| {
                 if v.terminal {
                     v.toggle_terminal(cx);
@@ -2484,13 +2484,22 @@ impl Render for Raster {
 
 fn main() {
     cli::dispatch();
-    Application::new().run(|cx: &mut App| {
+    let app = Application::new();
+    app.on_reopen(|_| unsafe { graphics::raster_show_dashboard() });
+    app.run(|cx: &mut App| {
         updates::init(cx);
+        cx.on_action(|_: &Settings, _| unsafe { graphics::raster_settings() });
         cx.on_action(|_: &Shortcuts, _| unsafe { graphics::raster_shortcuts() });
         cx.on_action(|_: &Minimize, _| unsafe { graphics::raster_minimize() });
+        cx.on_action(|_: &Close, cx| {
+            if unsafe { graphics::raster_close_window() } {
+                cx.hide();
+            }
+        });
         cx.on_action(|_: &Quit, cx| cx.quit());
         cx.on_action(|_: &Hide, cx| cx.hide());
         cx.bind_keys([
+            KeyBinding::new("cmd-,", Settings, None),
             KeyBinding::new("cmd-/", Shortcuts, None),
             KeyBinding::new("cmd-q", Quit, None),
             KeyBinding::new("cmd-w", Close, None),
@@ -2507,6 +2516,8 @@ fn main() {
             Menu {
                 name: "Raster".into(),
                 items: vec![
+                    MenuItem::action("Settings…", Settings),
+                    MenuItem::separator(),
                     MenuItem::action("Keyboard Shortcuts", Shortcuts),
                     MenuItem::action("Check for Updates…", CheckUpdates),
                     MenuItem::separator(),

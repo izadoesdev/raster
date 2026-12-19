@@ -24,7 +24,10 @@ unsafe extern "C" {
     ) -> bool;
     fn raster_process_shortcut(key: u8, shift: bool, option: bool) -> i32;
     pub fn raster_shortcuts();
+    pub fn raster_settings();
     pub fn raster_minimize();
+    pub fn raster_close_window() -> bool;
+    pub fn raster_show_dashboard();
     fn raster_terminal_frame(x: f64, y: f64, width: f64, height: f64);
     fn raster_status(device: *const libc::c_char, summary: *const libc::c_char);
     pub fn raster_reduce_motion() -> bool;
