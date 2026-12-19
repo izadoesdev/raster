@@ -12,6 +12,7 @@ bundle:
 	mkdir -p "$(APP)/Contents/MacOS" "$(APP)/Contents/Resources"
 	cp Info.plist "$(APP)/Contents/"
 	cp Raster.icns "$(APP)/Contents/Resources/"
+	install -m 0644 LICENSE "$(APP)/Contents/Resources/Raster-LICENSE.txt"
 	install -m 0644 target/swift/checkouts/SwiftTerm/LICENSE "$(APP)/Contents/Resources/SwiftTerm-LICENSE.txt"
 	install -m 0755 target/release/raster "$(BIN)/Raster"
 	$(CC) -Oz -Wall -Wextra -Werror src/cli/client.c -o "$(BIN)/raster-cli"

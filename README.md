@@ -9,15 +9,16 @@ The [published build](https://github.com/izadoesdev/homebrew-tap/releases/latest
 ```sh
 brew install --cask izadoesdev/tap/raster
 open -a Raster
+raster status
 ```
 
 The app is ad hoc signed and has no Apple notarization ticket. If macOS blocks the first launch, see [Apple’s guidance](https://support.apple.com/en-us/102445).
 
-Use **Raster → Check for Updates…** to check manually. Homebrew installations can also check daily and install updates on quit. This is off by default.
+Use **Raster → Check for Updates…** to check manually. Homebrew installations can also check daily and install updates on quit. This is off by default. To upgrade from the terminal, quit Raster and run `brew update && brew upgrade --cask izadoesdev/tap/raster`.
 
 ## CLI and coding agents
 
-The CLI is available from source. The Homebrew 0.2.2 release predates it. With the [build prerequisites](#build-from-source) installed, run `make cli` in this checkout. It links the bundled CLI into `~/.local/bin`. Keep the checkout and add that directory to your PATH.
+Homebrew installs the `raster` command with the app starting in 0.3.0. Run `raster --version` to check your installation.
 
 ```sh
 raster status
@@ -123,6 +124,8 @@ open target/Raster.app
 ```
 
 The local build stays in `target/`. You can run it alongside a Homebrew installation. Both copies use the same macOS preferences for saved devices.
+
+To use the CLI from this checkout, run `make cli`. It links the bundled client into `~/.local/bin`. Keep the checkout and add that directory to your PATH. If you also use Homebrew, `which raster` shows which copy your shell runs.
 
 `make install` copies the signed app to `~/Applications` using filesystem compression where available. `make package` creates a `.tar.xz` archive in `target/` and prints its SHA-256 digest.
 
