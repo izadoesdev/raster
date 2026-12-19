@@ -1,6 +1,6 @@
 [package]
 name = "raster"
-version = "0.5.0"
+version = "0.6.0"
 description = "A native macOS resource monitor for local apps and remote devices over SSH"
 license = "MIT"
 repository = "https://github.com/izadoesdev/raster"
