@@ -18,7 +18,25 @@ fn main() {
     println!("cargo:rustc-link-lib=framework=QuartzCore");
 
     let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
-    let swift = out.ancestors().nth(4).unwrap().join("swift");
+    let mut target = out
+        .ancestors()
+        .find(|p| p.file_name().is_some_and(|n| n == "build"))
+        .and_then(|p| p.parent())
+        .and_then(|p| p.parent())
+        .unwrap();
+    let same_as_env = env::var_os("CARGO_TARGET_DIR")
+        .map(PathBuf::from)
+        .is_some_and(|d| {
+            d == target
+                || std::fs::canonicalize(&d)
+                    .ok()
+                    .zip(std::fs::canonicalize(target).ok())
+                    .is_some_and(|(a, b)| a == b)
+        });
+    if !same_as_env && target.file_name() == env::var_os("TARGET").as_deref() {
+        target = target.parent().unwrap();
+    }
+    let swift = target.join("swift");
     let status = Command::new("swift")
         .args([
             "build",
