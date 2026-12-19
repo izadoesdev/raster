@@ -16,9 +16,17 @@ use std::{
     collections::{HashMap, VecDeque},
     fmt::Write as _,
     rc::Rc,
-    sync::Arc,
+    sync::{Arc, OnceLock},
     time::{Duration, Instant},
 };
+
+static SETTINGS_TX: OnceLock<smol::channel::Sender<()>> = OnceLock::new();
+
+extern "C" fn settings_changed() {
+    if let Some(tx) = SETTINGS_TX.get() {
+        let _ = tx.try_send(());
+    }
+}
 
 const BG: u32 = 0x131416;
 const PANEL: u32 = 0x1e1f22;
@@ -59,6 +67,8 @@ enum Column {
     Disk,
     Network,
     Gpu,
+    Download,
+    Upload,
 }
 
 const METRICS: [Column; 5] = [
@@ -66,6 +76,15 @@ const METRICS: [Column; 5] = [
     Column::Memory,
     Column::Disk,
     Column::Network,
+    Column::Gpu,
+];
+
+const SPLIT_METRICS: [Column; 6] = [
+    Column::Cpu,
+    Column::Memory,
+    Column::Disk,
+    Column::Download,
+    Column::Upload,
     Column::Gpu,
 ];
 
@@ -93,10 +112,127 @@ fn speed_text(n: u64) -> String {
     text + unit
 }
 
+fn network_card_text(network: Option<[u64; 2]>) -> String {
+    match network {
+        Some([rx, tx]) => format!("↓ {}\n↑ {}", speed_text(rx), speed_text(tx)),
+        None => "—".into(),
+    }
+}
+
+fn network_summary(network: Option<[u64; 2]>, partial: bool) -> String {
+    let prefix = if partial { "≈" } else { "" };
+    match network {
+        None => "—".into(),
+        Some([0, 0]) => format!("{prefix}0 B/s"),
+        Some([rx, 0]) => format!("{prefix}↓ {}", speed_text(rx)),
+        Some([0, tx]) => format!("{prefix}↑ {}", speed_text(tx)),
+        Some([rx, tx]) => format!("{prefix}↓ {}  ↑ {}", speed_text(rx), speed_text(tx)),
+    }
+}
+
+fn network_spoken(network: Option<[u64; 2]>, partial: bool) -> String {
+    let prefix = if partial { "about " } else { "" };
+    match network {
+        None => "unavailable".into(),
+        Some([0, 0]) => format!("{prefix}0 B/s"),
+        Some([rx, 0]) => format!("Download {prefix}{}", speed_text(rx)),
+        Some([0, tx]) => format!("Upload {prefix}{}", speed_text(tx)),
+        Some([rx, tx]) => format!(
+            "Download {prefix}{}, Upload {prefix}{}",
+            speed_text(rx),
+            speed_text(tx)
+        ),
+    }
+}
+
+fn normalize_series(values: &mut [f32], max: f32) {
+    for sample in values {
+        if *sample >= 0. {
+            *sample = (*sample / max).min(1.);
+        }
+    }
+}
+
+fn scale_network_series(down: &mut [f32], up: &mut [f32], relative: bool) {
+    let peak = |values: &[f32]| values.iter().copied().fold(0f32, f32::max);
+    let peak_down = peak(down);
+    let peak_up = peak(up);
+    if relative {
+        let max = (peak_down.max(peak_up) * 1.1).max(1.);
+        normalize_series(down, max);
+        normalize_series(up, max);
+    } else {
+        normalize_series(down, (peak_down * 1.1).max(1.));
+        normalize_series(up, (peak_up * 1.1).max(1.));
+    }
+}
+
+fn network_cell(usage: Usage, partial: bool, color: u32, compact: bool) -> Div {
+    let prefix = || {
+        div()
+            .flex_none()
+            .text_size(px(10.5))
+            .text_color(rgb(MUTED))
+            .child("≈")
+    };
+    let part = |arrow: &'static str, tint: u32, value: u64, approx: bool, stacked: bool| {
+        line()
+            .justify_end()
+            .gap(px(1.5))
+            .when(approx && !stacked, |d| d.text_size(px(11.)))
+            .when(approx, |d| d.child(prefix()))
+            .child(
+                div()
+                    .flex_none()
+                    .when(!stacked, |d| d.text_size(px(11.)))
+                    .text_color(rgb(tint))
+                    .child(arrow),
+            )
+            .child(div().text_color(rgb(color)).child(speed_text(value)))
+    };
+    match usage.network {
+        None => div().text_right().child("—"),
+        Some([0, 0]) => div()
+            .text_right()
+            .child(if partial { "≈0 B/s" } else { "0 B/s" }),
+        Some([rx, 0]) => part("↓", GREEN, rx, partial, false),
+        Some([0, tx]) => part("↑", BLUE, tx, partial, false),
+        Some([rx, tx]) => div()
+            .flex()
+            .flex_col()
+            .items_end()
+            .justify_center()
+            .text_size(px(if compact { 10. } else { 10.5 }))
+            .line_height(px(if compact { 12. } else { 13. }))
+            .child(part("↓", GREEN, rx, partial, true))
+            .child(part("↑", BLUE, tx, false, true)),
+    }
+}
+
+fn inspect_sort(
+    original: Column,
+    metric: Column,
+    current_sort: Column,
+    split_local: bool,
+) -> Column {
+    if metric == Column::Network && split_local {
+        if original == Column::Upload || current_sort == Column::Upload {
+            Column::Upload
+        } else {
+            Column::Download
+        }
+    } else {
+        metric
+    }
+}
+
 impl Column {
     fn sortable(self, device: Option<&remote::Device>) -> bool {
         device.is_none_or(|d| {
-            !matches!(self, Self::Network | Self::Gpu) && !(d.windows && self == Self::Disk)
+            !matches!(
+                self,
+                Self::Network | Self::Download | Self::Upload | Self::Gpu
+            ) && !(d.windows && self == Self::Disk)
         })
     }
 
@@ -107,6 +243,8 @@ impl Column {
             Self::Memory => "Memory",
             Self::Disk => "Disk",
             Self::Network => "Network",
+            Self::Download => "Download",
+            Self::Upload => "Upload",
             Self::Gpu => "GPU",
         }
     }
@@ -116,7 +254,8 @@ impl Column {
             Self::Cpu => BLUE,
             Self::Memory => 0xbda2ff,
             Self::Disk => 0xffac6d,
-            Self::Network => GREEN,
+            Self::Network | Self::Download => GREEN,
+            Self::Upload => BLUE,
             Self::Gpu => 0xff8eac,
         }
     }
@@ -126,6 +265,8 @@ impl Column {
             Self::Memory => "memorychip",
             Self::Disk => "internaldrive",
             Self::Network => "arrow.up.arrow.down",
+            Self::Download => "arrow.down",
+            Self::Upload => "arrow.up",
             Self::Gpu => "cube",
             Self::Name => "square.grid.2x2",
         }
@@ -138,6 +279,8 @@ impl Column {
             Self::Memory => Some(u.memory as f64),
             Self::Disk => u.disk.map(|[a, b]| a as f64 + b as f64),
             Self::Network => u.network.map(|[a, b]| a as f64 + b as f64),
+            Self::Download => u.network.map(|[rx, _]| rx as f64),
+            Self::Upload => u.network.map(|[_, tx]| tx as f64),
         }
     }
 
@@ -162,6 +305,9 @@ impl Column {
     }
 
     fn cell_text(self, usage: Usage, partial: bool) -> String {
+        if self == Self::Network {
+            return network_summary(usage.network, partial);
+        }
         let (mut text, unit) = self.display(usage, false);
         if !matches!(unit, "" | "%") {
             text.push(' ');
@@ -189,7 +335,7 @@ impl Column {
                 .disk
                 .map(|[a, b]| format!("Read {}    Write {}", speed_text(a), speed_text(b)))
                 .unwrap_or_else(|| "Disk counters unavailable".into()),
-            Self::Network => u
+            Self::Network | Self::Download | Self::Upload => u
                 .network
                 .map(|[a, b]| format!("Download {}    Upload {}", speed_text(a), speed_text(b)))
                 .unwrap_or_else(|| "Network counters unavailable".into()),
@@ -335,7 +481,8 @@ impl History {
             return Err("Select a later point to compare");
         }
         if metric.value(current.system).is_none()
-            || (metric == Column::Network && !(current.network_ok && before.network_ok))
+            || (matches!(metric, Column::Network | Column::Download | Column::Upload)
+                && !(current.network_ok && before.network_ok))
             || (metric == Column::Gpu && !(current.gpu_ok && before.gpu_ok))
         {
             return Err("App readings unavailable");
@@ -456,6 +603,8 @@ impl Report {
 struct Raster {
     terminal: bool,
     show_hardware: bool,
+    split_network: bool,
+    relative_network_graph: bool,
     device: Option<remote::Device>,
     focus: FocusHandle,
     font: Font,
@@ -466,6 +615,7 @@ struct Raster {
     history: History,
     archive: Option<cli::history::Archive>,
     sampling: Option<Task<()>>,
+    _settings_watch: Task<()>,
     refreshing: bool,
     filter: Filter,
     query: String,
@@ -505,10 +655,20 @@ impl Raster {
             }
         })
         .detach();
+        let (tx, rx) = smol::channel::unbounded();
+        let _ = SETTINGS_TX.set(tx);
+        unsafe { graphics::raster_on_settings_change(settings_changed) };
+        let settings_watch = cx.spawn(async move |view, cx| {
+            while rx.recv().await.is_ok() {
+                let _ = view.update(cx, |v, cx| v.sync_settings(cx));
+            }
+        });
         Self {
             device: None,
             terminal: false,
             show_hardware: false,
+            split_network: unsafe { graphics::raster_split_network_columns() },
+            relative_network_graph: unsafe { graphics::raster_relative_network_graph() },
             focus,
             font,
             icons: Icons::default(),
@@ -523,6 +683,7 @@ impl Raster {
                 .map_err(|error| eprintln!("Raster history: {error}"))
                 .ok(),
             sampling: Some(Self::sample(None, cx)),
+            _settings_watch: settings_watch,
             refreshing: false,
             filter: Filter::All,
             query: String::new(),
@@ -1060,7 +1221,32 @@ impl Raster {
         );
     }
 
+    fn sync_settings(&mut self, cx: &mut Context<Self>) {
+        let split = unsafe { graphics::raster_split_network_columns() };
+        let relative = unsafe { graphics::raster_relative_network_graph() };
+        if self.split_network == split && self.relative_network_graph == relative {
+            return;
+        }
+        self.split_network = split;
+        self.relative_network_graph = relative;
+        if self.device.is_none() {
+            if self.split_network && self.sort == Column::Network {
+                self.sort = Column::Download;
+            } else if !self.split_network && matches!(self.sort, Column::Download | Column::Upload)
+            {
+                self.sort = Column::Network;
+            }
+        }
+        self.rebuild(false);
+        cx.notify();
+    }
+
     fn order(&mut self, column: Column, cx: &mut Context<Self>) {
+        let column = if column == Column::Network && self.device.is_none() && self.split_network {
+            Column::Download
+        } else {
+            column
+        };
         if !self.sortable(column) {
             return;
         }
@@ -1107,10 +1293,11 @@ impl Raster {
     }
 
     fn inspect(&mut self, metric: Column, index: usize, cx: &mut Context<Self>) {
-        let metric = if metric == Column::Name {
-            Column::Cpu
-        } else {
-            metric
+        let original = metric;
+        let metric = match metric {
+            Column::Name => Column::Cpu,
+            Column::Download | Column::Upload => Column::Network,
+            other => other,
         };
         let selected = &self.history.selected;
         if index >= self.history.frames.len()
@@ -1120,8 +1307,14 @@ impl Raster {
         {
             return;
         }
-        if self.sortable(metric) && (self.sort != metric || selected.is_none()) {
-            self.sort = metric;
+        let sort = inspect_sort(
+            original,
+            metric,
+            self.sort,
+            self.device.is_none() && self.split_network,
+        );
+        if self.sortable(sort) && (self.sort != sort || selected.is_none()) {
+            self.sort = sort;
             self.descending = true;
         }
         self.history.selected = Some(Inspection {
@@ -1215,6 +1408,9 @@ impl Raster {
                         return self.inspect_peak(metric, cx);
                     }
                     return self.order(metric, cx);
+                }
+                "6" if self.device.is_none() && self.split_network => {
+                    return self.order(Column::Upload, cx);
                 }
                 _ => return,
             }
@@ -1584,11 +1780,16 @@ impl Raster {
         let color = metric.color();
         let frames = &self.history.frames;
         let report = self.history.current();
-        let (mut text, unit) =
-            report.map_or_else(|| ("—".into(), ""), |r| metric.display(r.system, true));
+        let network = metric == Column::Network;
+        let (mut text, unit) = if network {
+            (network_card_text(report.and_then(|r| r.system.network)), "")
+        } else {
+            report.map_or_else(|| ("—".into(), ""), |r| metric.display(r.system, true))
+        };
         let memory = report.filter(|_| metric == Column::Memory);
         let mut warnings = Vec::new();
         let mut samples = Vec::with_capacity(slots.len());
+        let mut secondary = Vec::with_capacity(if network { slots.len() } else { 0 });
         let mut peak = 0f32;
         for &slot in slots {
             let frame = slot.map(|i| &frames[i]);
@@ -1600,19 +1801,29 @@ impl Raster {
                     warnings.push((samples.len(), pressure.color()));
                 }
             }
-            let value = frame
-                .and_then(|r| metric.value(r.system))
-                .map_or(-1., |v| v as f32);
-            samples.push(value);
-            peak = peak.max(value);
+            if network {
+                let (rx, tx) = frame
+                    .and_then(|r| r.system.network)
+                    .map_or((-1., -1.), |[rx, tx]| (rx as f32, tx as f32));
+                samples.push(rx);
+                secondary.push(tx);
+            } else {
+                let value = frame
+                    .and_then(|r| metric.value(r.system))
+                    .map_or(-1., |v| v as f32);
+                samples.push(value);
+                peak = peak.max(value);
+            }
         }
-        let max = match metric {
-            Column::Memory => report.map_or(1., |r| r.machine.ram as f32),
-            Column::Cpu | Column::Gpu => (peak * 1.15).clamp(30., 100.),
-            _ => (peak * 1.1).max(1.),
-        };
-        for sample in &mut samples {
-            *sample = (*sample / max).min(1.);
+        if network {
+            scale_network_series(&mut samples, &mut secondary, self.relative_network_graph);
+        } else {
+            let max = match metric {
+                Column::Memory => report.map_or(1., |r| r.machine.ram as f32),
+                Column::Cpu | Column::Gpu => (peak * 1.15).clamp(30., 100.),
+                _ => (peak * 1.1).max(1.),
+            };
+            normalize_series(&mut samples, max);
         }
         let pressure = memory
             .filter(|_| self.device.is_none())
@@ -1621,7 +1832,7 @@ impl Raster {
             let gb = r.machine.ram as f64 / GIB;
             let precision = usize::from(self.device.is_some() && gb < 10.);
             write!(text, " / {gb:.precision$} GB").unwrap();
-        } else {
+        } else if !network {
             text.push(' ');
             text.push_str(unit);
         }
@@ -1635,7 +1846,14 @@ impl Raster {
             .as_ref()
             .is_some_and(|point| point.metric == metric);
         let plot = drag.clone();
-        let mut description = format!("{} {text}", metric.label());
+        let mut description = if network {
+            format!(
+                "Network, {}",
+                network_spoken(report.and_then(|r| r.system.network), false)
+            )
+        } else {
+            format!("{} {text}", metric.label())
+        };
         if let Some(p) = pressure {
             write!(description, ", memory pressure {}", p.label()).unwrap();
         }
@@ -1711,6 +1929,7 @@ impl Raster {
             .child(graph(
                 drag,
                 samples,
+                network.then_some((BLUE, secondary)),
                 frames.back().map_or(0., |r| r.machine.uptime()),
                 live,
                 selected,
@@ -2038,9 +2257,18 @@ impl Raster {
         let value_width = match self.sort {
             Column::Cpu | Column::Gpu => 55.,
             Column::Memory => 60.,
+            Column::Network => 74.,
             _ => 69.,
         };
-        let has_meter = child.is_none() && width >= value_width + 47. && self.peak > 0.;
+        let has_meter = child.is_none()
+            && width
+                >= value_width
+                    + if self.sort == Column::Network {
+                        43.
+                    } else {
+                        47.
+                    }
+            && self.peak > 0.;
         let (shift, level) = window.with_id(id.clone(), |window| {
             let shift = graphics::rank_offset(window, index, animate);
             let level = if has_meter {
@@ -2184,8 +2412,20 @@ impl Raster {
                 } else {
                     0xc4c5cc
                 };
-                let text = m.cell_text(usage, multi && group.partial(m));
-                write!(spoken, ", {} {text}", m.label()).unwrap();
+                let partial = multi && group.partial(m);
+                let cell = if m == Column::Network {
+                    write!(
+                        spoken,
+                        ", Network {}",
+                        network_spoken(usage.network, partial)
+                    )
+                    .unwrap();
+                    network_cell(usage, partial, color, compact)
+                } else {
+                    let text = m.cell_text(usage, partial);
+                    write!(spoken, ", {} {text}", m.label()).unwrap();
+                    div().text_right().child(text)
+                };
                 line()
                     .id(("cell", m as usize))
                     .justify_end()
@@ -2196,12 +2436,7 @@ impl Raster {
                     .when(active && has_meter && value.is_some(), |d| {
                         d.child(meter(level, m.color()))
                     })
-                    .child(
-                        div()
-                            .text_right()
-                            .when(active && has_meter, |d| d.w(px(value_width)))
-                            .child(text),
-                    )
+                    .child(cell.when(active && has_meter, |d| d.w(px(value_width))))
             }))
             .child(readout(Some(spoken)));
         div().w_full().h(px(height)).child(content)
@@ -2333,12 +2568,16 @@ impl Render for Raster {
         let compact = w < 700.;
         let narrow = w < 540.;
         let processes = !self.terminal && !self.show_hardware;
+        let split = self.device.is_none() && self.split_network;
         let columns: &'static [Column] = if !compact {
             match &self.device {
+                None if split => &SPLIT_METRICS,
                 None => &METRICS,
                 Some(d) if d.windows => &METRICS[..2],
                 Some(_) => &METRICS[..3],
             }
+        } else if matches!(self.sort, Column::Download | Column::Upload) {
+            &[Column::Download, Column::Upload]
         } else if self.sort == Column::Network {
             &[Column::Memory, Column::Network]
         } else if self.sort == Column::Gpu {
@@ -2350,6 +2589,8 @@ impl Render for Raster {
         };
         let width = if compact {
             (w * 0.215).clamp(80., 110.)
+        } else if split {
+            (w * 0.118).clamp(86., 155.)
         } else if self.device.is_none() {
             (w * 0.14).clamp(95., 175.)
         } else {
@@ -2758,6 +2999,77 @@ mod tests {
         assert!(selection.targets(&report).iter().all(|p| p.pid != 3));
         selection.refresh(&report, &[], &search);
         assert!(selection.targets(&report).is_empty());
+    }
+
+    #[test]
+    fn network_direction_formatting_and_dual_series_normalization() {
+        use super::{network_card_text, network_spoken, network_summary, scale_network_series};
+        assert_eq!(network_card_text(None), "—");
+        assert_eq!(network_card_text(Some([0, 0])), "↓ 0 B/s\n↑ 0 B/s");
+        assert_eq!(
+            network_card_text(Some([3_400_000, 120_000])),
+            "↓ 3.4 MB/s\n↑ 120 KB/s"
+        );
+        assert_eq!(network_summary(None, false), "—");
+        assert_eq!(network_summary(Some([0, 0]), false), "0 B/s");
+        assert_eq!(network_summary(Some([0, 0]), true), "≈0 B/s");
+        assert_eq!(network_summary(Some([512, 0]), false), "↓ 512 B/s");
+        assert_eq!(network_summary(Some([0, 2000]), false), "↑ 2.0 KB/s");
+        assert_eq!(
+            network_summary(Some([1_500_000, 50_000]), true),
+            "≈↓ 1.5 MB/s  ↑ 50.0 KB/s"
+        );
+        assert_eq!(
+            network_spoken(Some([1_500_000, 50_000]), false),
+            "Download 1.5 MB/s, Upload 50.0 KB/s"
+        );
+        assert_eq!(
+            network_spoken(Some([1_500_000, 50_000]), true),
+            "Download about 1.5 MB/s, Upload about 50.0 KB/s"
+        );
+        assert_eq!(network_spoken(Some([0, 0]), true), "about 0 B/s");
+
+        let mut down = [1_000_000., -1., 200_000.];
+        let mut up = [10_000., -1., 5_000.];
+        scale_network_series(&mut down, &mut up, true);
+        assert!(down[1] < 0. && up[1] < 0.);
+        assert!((down[0] - 1. / 1.1).abs() < 1e-5);
+        assert!((up[0] - 0.01 / 1.1).abs() < 1e-5);
+
+        let mut down = [1_000_000., -1., 200_000.];
+        let mut up = [10_000., -1., 5_000.];
+        scale_network_series(&mut down, &mut up, false);
+        assert!(down[1] < 0. && up[1] < 0.);
+        assert!((down[0] - 1. / 1.1).abs() < 1e-5);
+        assert!((up[0] - 1. / 1.1).abs() < 1e-5);
+
+        let usage = Usage {
+            network: Some([4_000, 12_000]),
+            ..Default::default()
+        };
+        assert_eq!(Column::Download.value(usage), Some(4_000.));
+        assert_eq!(Column::Upload.value(usage), Some(12_000.));
+        assert_eq!(Column::Download.cell_text(usage, false), "4.0 KB/s");
+        assert_eq!(Column::Upload.cell_text(usage, true), "≈12.0 KB/s");
+        assert_eq!(
+            super::inspect_sort(Column::Upload, Column::Network, Column::Upload, true),
+            Column::Upload
+        );
+        assert_eq!(
+            super::inspect_sort(Column::Network, Column::Network, Column::Upload, true),
+            Column::Upload
+        );
+        assert_eq!(
+            super::inspect_sort(Column::Network, Column::Network, Column::Cpu, true),
+            Column::Download
+        );
+        assert_eq!(
+            super::inspect_sort(Column::Network, Column::Network, Column::Upload, false),
+            Column::Network
+        );
+
+        let settings = gpui::Keystroke::parse("cmd-,").unwrap();
+        assert!(settings.modifiers.platform && settings.key == ",");
     }
 
     #[test]

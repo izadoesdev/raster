@@ -25,6 +25,9 @@ unsafe extern "C" {
     fn raster_process_shortcut(key: u8, shift: bool, option: bool) -> i32;
     pub fn raster_shortcuts();
     pub fn raster_settings();
+    pub fn raster_split_network_columns() -> bool;
+    pub fn raster_relative_network_graph() -> bool;
+    pub fn raster_on_settings_change(callback: extern "C" fn());
     pub fn raster_minimize();
     pub fn raster_close_window() -> bool;
     pub fn raster_show_dashboard();
@@ -47,6 +50,8 @@ unsafe extern "C" {
         index: u32,
         rgb: u32,
         samples: *const f32,
+        secondary_rgb: u32,
+        secondary: *const f32,
         n: usize,
         tick: f64,
         live: bool,
@@ -364,19 +369,33 @@ pub fn meter(level: f32, color: u32) -> impl IntoElement {
 pub fn graph(
     drag: crate::ChartDrag,
     samples: Vec<f32>,
+    secondary: Option<(u32, Vec<f32>)>,
     tick: f64,
     live: bool,
     selected: Option<usize>,
     warnings: Vec<(usize, u32)>,
 ) -> impl IntoElement {
+    debug_assert!(
+        secondary
+            .as_ref()
+            .is_none_or(|(_, values)| values.len() == samples.len())
+    );
     canvas(
         move |bounds, _, _| drag.bounds.set(bounds),
         move |bounds, _, window, _| {
+            let (secondary_color, secondary_ptr) = secondary
+                .as_ref()
+                .filter(|(_, values)| values.len() == samples.len() && !values.is_empty())
+                .map_or((0, std::ptr::null()), |(color, values)| {
+                    (*color, values.as_ptr())
+                });
             unsafe {
                 raster_plot(
                     drag.metric as u32 - 1,
                     drag.metric.color(),
                     samples.as_ptr(),
+                    secondary_color,
+                    secondary_ptr,
                     samples.len(),
                     tick,
                     live,
@@ -407,17 +426,28 @@ pub fn graph(
                     Bounds::new(point(x, bounds.top()), size(px(1.), bounds.size.height)),
                     rgba(0xffffffab),
                 ));
-                let value = samples[i];
-                if value >= 0. {
+                let paint_dot = |window: &mut Window, value: f32, color: u32| {
+                    if value < 0. {
+                        return;
+                    }
                     let y = bounds.bottom() - (bounds.size.height - px(2.)) * value - px(1.);
                     let y = y.clamp(bounds.top() + px(3.), bounds.bottom() - px(3.));
                     window.paint_quad(
                         fill(
                             Bounds::new(point(x - px(2.5), y - px(3.)), size(px(6.), px(6.))),
-                            rgb(0xffffff),
+                            rgb(color),
                         )
                         .corner_radii(px(3.)),
                     );
+                };
+                if let Some((color, values)) = secondary
+                    .as_ref()
+                    .filter(|(_, values)| values.len() == samples.len())
+                {
+                    paint_dot(window, values[i], *color);
+                    paint_dot(window, samples[i], drag.metric.color());
+                } else {
+                    paint_dot(window, samples[i], 0xffffff);
                 }
             }
         },
