@@ -94,11 +94,15 @@ Only redirected traces write readings to disk. They can include private names an
 
 ## Control a process
 
-Right-click a row, Control-click it, or select it with the arrow keys and press **Shift-F10**. Copy the PID or path, show the file in Finder, or bring an app to the front. An app’s controls target its main process only. Expand the row to choose a helper or distinguish processes with the same name.
+Right-click a row, Control-click it, or select it with the arrow keys and press **Shift-F10**. You can also copy a PID or path, show the file in Finder, or bring an app to the front.
 
-**Suspend** stops execution without freeing memory. A pause icon marks suspended processes and their groups. Choose **Resume** to continue. **Terminate** requests an exit and **Kill** stops the process immediately. Both ask for confirmation because unsaved work can be lost.
+- **One group** — Right-click a group such as `node` and choose **Kill All…**. When Raster identifies an app’s main process, it lists controls for that process separately. Expand the group to choose individual helpers.
+- **Several rows** — Command-click to add or remove processes and groups. Shift-click or use Shift with the up and down arrows to extend a range. Right-click a selected row or click **Actions** in the footer. Escape clears the selection.
+- **Search results** — Search for a name or PID, then click **Select all** or press Return and Command-A. While typing, Command-A selects the search text. If only a helper matches, its siblings stay out of the selection.
 
-Controls require a live local reading and a process that macOS lets you control. Raster checks the process identity again when delivering a signal. Historical readings, remote devices and Macs without identity-checked signals remain read-only.
+**Suspend** pauses execution without freeing memory. A pause icon marks suspended processes and their groups. Choose **Resume** to continue. **Terminate** requests an exit and **Kill** stops execution immediately. Both ask for confirmation because unsaved work can be lost. Check the names and PIDs before confirming a batch.
+
+Controls require a live local reading and a process that macOS lets you control. Raster targets the selected processes once, skips protected processes and checks identity at delivery. Newly launched processes stay out of an existing selection. Historical readings, remote devices and Macs without identity-checked signals remain read-only.
 
 ## Inspect a spike
 

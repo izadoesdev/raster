@@ -6,6 +6,7 @@ use std::{cell::RefCell, collections::HashMap, ffi::CString, sync::Arc, time::In
 struct MenuProcess {
     pid: i32,
     start: u64,
+    name: *const libc::c_char,
 }
 
 unsafe extern "C" {
@@ -15,6 +16,7 @@ unsafe extern "C" {
         members: *const MenuProcess,
         count: usize,
         expanded: bool,
+        selection: bool,
         live: bool,
         x: f64,
         y: f64,
@@ -75,26 +77,44 @@ pub fn process_menu(
     group: &crate::stats::Group,
     child: Option<usize>,
     expanded: bool,
+    processes: Vec<&crate::stats::Process>,
     local: bool,
     live: bool,
     position: Point<Pixels>,
 ) -> bool {
-    let (name, path, processes) = if let Some(i) = child {
-        let p = &group.members[i];
-        (p.name(), &p.path, std::slice::from_ref(p))
-    } else {
-        (group.name(), &group.key, group.members.as_slice())
+    let Some(first) = processes.first() else {
+        return false;
     };
+    let full_group = child.is_none()
+        && group.members.len() == processes.len()
+        && processes
+            .iter()
+            .zip(&group.members)
+            .all(|(a, b)| std::ptr::eq(*a, b));
+    let selection = !full_group && processes.len() > 1;
+    let (name, path) = if selection {
+        (format!("{} selected", processes.len()), "")
+    } else if full_group {
+        (group.name().to_owned(), group.key.as_ref())
+    } else {
+        (first.name().to_owned(), first.path.as_ref())
+    };
+    let names: Vec<_> = processes
+        .iter()
+        .map(|p| CString::new(p.name()).unwrap_or_default())
+        .collect();
     let members: Vec<_> = processes
         .iter()
-        .map(|p| MenuProcess {
+        .zip(&names)
+        .map(|(p, name)| MenuProcess {
             pid: p.pid,
             start: p.start,
+            name: name.as_ptr(),
         })
         .collect();
     let name = CString::new(name).unwrap_or_default();
     // Remote names and PIDs must never be resolved on this Mac.
-    let path = local.then(|| CString::new(path.as_ref()).unwrap_or_default());
+    let path = local.then(|| CString::new(path).unwrap_or_default());
     unsafe {
         raster_process_menu(
             name.as_ptr(),
@@ -102,6 +122,7 @@ pub fn process_menu(
             members.as_ptr(),
             members.len(),
             expanded,
+            selection,
             live,
             position.x.into(),
             position.y.into(),

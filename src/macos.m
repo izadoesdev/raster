@@ -381,6 +381,7 @@ extern int proc_signal_with_audittoken(audit_token_t *, int) __attribute__((weak
 typedef struct {
     pid_t pid;
     uint64_t start;
+    const char *name;
 } MenuProcess;
 
 int raster_process_token(pid_t pid, uint64_t start, audit_token_t *token, bool *stopped) {
@@ -407,49 +408,116 @@ int raster_process_token(pid_t pid, uint64_t start, audit_token_t *token, bool *
     return 0;
 }
 
-static void processError(NSString *title, NSString *message) {
+// A confirmation sheet outlives the menu and the Rust report that supplied its rows.
+@interface RasterTarget : NSObject {
+    @public
+    audit_token_t token;
+    bool stopped;
+    NSString *title;
+}
+@end
+@implementation RasterTarget
+@end
+
+static NSString *processCount(NSUInteger n) {
+    return [NSString stringWithFormat:@"%zu %@", n, n == 1 ? @"process" : @"processes"];
+}
+
+static NSString *processTitle(NSString *name, pid_t pid) {
+    // File names can contain line breaks. Keep one target per line in confirmation sheets.
+    name = [[name componentsSeparatedByCharactersInSet:NSCharacterSet.newlineCharacterSet] componentsJoinedByString:@" "];
+    return [NSString stringWithFormat:@"%@ · PID %d", name, pid];
+}
+
+static NSAlert *processAlert(NSString *title, NSString *message, NSArray<NSString *> *rows) {
     NSAlert *alert = [NSAlert new];
     alert.messageText = title;
     alert.informativeText = message;
-    [alert beginSheetModalForWindow:dashboard() completionHandler:nil];
-}
-
-static void signalProcess(NSString *title, audit_token_t token, int signal, bool stopped) {
-    int error = proc_signal_with_audittoken(&token, signal);
-    // A stopped process cannot handle a pending termination request until it runs.
-    if (!error && signal == SIGTERM && stopped) {
-        error = proc_signal_with_audittoken(&token, SIGCONT);
-        if (error == ESRCH) return;
+    if (rows.count) {
+        NSScrollView *list = [NSTextView scrollableTextView];
+        list.frame = NSMakeRect(0, 0, 328, MIN(180, 20 * rows.count + 12));
+        NSTextView *text = list.documentView;
+        text.editable = NO;
+        text.font = [NSFont systemFontOfSize:12];
+        text.textContainerInset = NSMakeSize(2, 5);
+        text.string = [rows componentsJoinedByString:@"\n"];
+        alert.accessoryView = list;
     }
-    if (error) processError(title, error == ESRCH ? @"The process exited or changed. Select it again in the live list."
-                                                : [NSString stringWithUTF8String:strerror(error)]);
+    return alert;
 }
 
-static void confirmEnd(NSString *title, audit_token_t token, int signal, bool stopped) {
+static void signalProcesses(NSArray<RasterTarget *> *targets, int signal) {
+    NSMutableArray *failures = [NSMutableArray array];
+    for (RasterTarget *p in targets) {
+        if ((signal == SIGSTOP && p->stopped) || (signal == SIGCONT && !p->stopped)) continue;
+        int error = proc_signal_with_audittoken(&p->token, signal);
+        // A stopped process cannot handle a pending termination request until it runs.
+        if (!error && signal == SIGTERM && p->stopped) {
+            error = proc_signal_with_audittoken(&p->token, SIGCONT);
+            if (error == ESRCH) continue;
+        }
+        if (error) {
+            NSString *reason = error == ESRCH ? @"Process exited or changed" : @(strerror(error));
+            [failures addObject:[NSString stringWithFormat:@"%@ — %@", p->title, reason]];
+        }
+    }
+    if (failures.count) {
+        NSString *title = [@"Couldn’t control " stringByAppendingString:processCount(failures.count)];
+        NSAlert *alert = processAlert(title, @"Check the live list and try again.", failures);
+        [alert beginSheetModalForWindow:dashboard() completionHandler:nil];
+    }
+}
+
+static void controlProcesses(NSArray<RasterTarget *> *targets, NSArray<NSString *> *skipped, int signal) {
+    BOOL bulk = targets.count + skipped.count > 1;
+    BOOL suspend = signal == SIGSTOP;
+    if (signal == SIGCONT || (suspend && !bulk)) {
+        signalProcesses(targets, signal);
+        return;
+    }
+    if (suspend) {
+        NSMutableArray *running = [NSMutableArray array];
+        for (RasterTarget *p in targets) if (!p->stopped) [running addObject:p];
+        targets = running;
+    }
+    if (!targets.count) return;
     BOOL force = signal == SIGKILL;
-    NSString *action = force ? @"Kill" : @"Terminate";
-    NSAlert *alert = [NSAlert new];
-    alert.messageText = [NSString stringWithFormat:@"%@ %@?", action, title];
-    alert.informativeText = force ? @"This stops the process immediately. Unsaved changes will be lost."
-        : stopped ? @"Raster will resume the process so it can handle the termination request. Unsaved changes may be lost."
-                  : @"This asks the process to exit. Unsaved changes may be lost.";
+    NSString *action = suspend ? @"Suspend" : force ? @"Kill" : @"Terminate";
+    NSString *subject = bulk ? processCount(targets.count) : targets.firstObject->title;
+    NSMutableArray *rows = [NSMutableArray array];
+    BOOL stopped = NO;
+    for (RasterTarget *p in targets) {
+        if (bulk) [rows addObject:p->title];
+        stopped |= p->stopped;
+    }
+    NSString *message = suspend ? @"These processes will pause until resumed. Apps that depend on them may stop responding."
+        : force ? @"This stops execution immediately. Unsaved changes will be lost."
+        : stopped ? @"Raster will resume suspended processes to handle the exit request. Unsaved changes may be lost."
+                  : @"This requests a clean exit. Unsaved changes may be lost.";
+    if (skipped.count) {
+        message = [message stringByAppendingFormat:@" Raster will skip %zu.", skipped.count];
+        [rows addObject:@"\nSkipped"];
+        [rows addObjectsFromArray:skipped];
+    }
+    NSAlert *alert = processAlert([NSString stringWithFormat:@"%@ %@?", action, subject], message, rows);
     [alert addButtonWithTitle:@"Cancel"].keyEquivalent = @"\r";
-    [alert addButtonWithTitle:action].hasDestructiveAction = YES;
+    [alert addButtonWithTitle:action].hasDestructiveAction = !suspend;
     [alert beginSheetModalForWindow:dashboard() completionHandler:^(NSModalResponse response) {
-        if (response == NSAlertSecondButtonReturn) signalProcess(title, token, signal, stopped);
+        if (response == NSAlertSecondButtonReturn) signalProcesses(targets, signal);
     }];
 }
 
 bool raster_process_menu(const char *name, const char *path, const MenuProcess *members,
-                         size_t count, bool expanded, bool live, double x, double y) {
+                         size_t count, bool expanded, bool selection, bool live, double x, double y) {
     @autoreleasepool {
+        if (!count) return false;
         NSString *label = [NSString stringWithUTF8String:name];
         NSString *file = path ? [NSString stringWithUTF8String:path] : nil;
-        BOOL group = count > 1;
-        const MenuProcess *target = group ? NULL : members;
+        BOOL group = !selection && count > 1;
+        const MenuProcess *target = group || selection ? NULL : members;
         NSRunningApplication *app = nil;
-        // A bundle can own many helpers. Never pick an arbitrary member or signal the group.
-        if (live && [file hasSuffix:@".app"]) {
+        // Only offer main-process actions when the bundle has a single identifiable owner.
+        if (!selection && live && [file hasSuffix:@".app"]) {
             for (size_t i = 0; i < count; i++) {
                 NSRunningApplication *candidate = [NSRunningApplication runningApplicationWithProcessIdentifier:members[i].pid];
                 if (![candidate.bundleURL.path isEqualToString:file]) continue;
@@ -470,8 +538,8 @@ bool raster_process_menu(const char *name, const char *path, const MenuProcess *
             row.enabled = tag != 0;
             if (symbol) row.image = [NSImage imageWithSystemSymbolName:symbol accessibilityDescription:nil];
         };
-        NSString *title = target ? [NSString stringWithFormat:@"%@ · PID %d", label, target->pid]
-                                 : [NSString stringWithFormat:@"%@ · %zu processes", label, count];
+        NSString *title = selection ? label : target ? processTitle(label, target->pid)
+            : [NSString stringWithFormat:@"%@ · %zu processes", label, count];
         void (^header)(NSString *) = ^(NSString *text) {
             if (@available(macOS 14, *)) [menu addItem:[NSMenuItem sectionHeaderWithTitle:text]];
             else item(text, nil, 0);
@@ -482,28 +550,55 @@ bool raster_process_menu(const char *name, const char *path, const MenuProcess *
         if (app && target->pid != getpid()) item(@"Bring to Front", @"macwindow", Activate);
         if (file.isAbsolutePath) item(@"Show in Finder", @"folder", Reveal);
         if (menu.numberOfItems > 1) [menu addItem:NSMenuItem.separatorItem];
-        item(@"Copy Name", @"doc.on.doc", CopyName);
+        item(selection ? @"Copy Names" : @"Copy Name", @"doc.on.doc", CopyName);
         item(target ? @"Copy PID" : @"Copy PIDs", @"number", CopyPID);
         if (file.isAbsolutePath) item(@"Copy Path", @"link", CopyPath);
         [menu addItem:NSMenuItem.separatorItem];
 
-        audit_token_t token = {};
-        bool stopped = false;
+        RasterTarget *main = nil;
+        NSMutableArray<RasterTarget *> *targets = [NSMutableArray array];
+        NSMutableArray<NSString *> *skipped = [NSMutableArray array];
         if (!path || !live) {
             item(!path ? @"Remote process · Read only" : @"Controls require a live reading", @"lock", 0);
-        } else if (!target) {
-            item(@"Select an individual process", @"arrow.turn.down.right", 0);
+        } else if (!proc_signal_with_audittoken) {
+            item(@"Controls unavailable on this macOS", @"lock", 0);
         } else {
-            int err = raster_process_token(target->pid, target->start, &token, &stopped);
-            if (err) {
-                item(err == ESRCH ? @"Process has exited" : err == ENOTSUP ? @"Controls unavailable on this macOS"
-                     : target->pid == getpid() ? @"Raster can’t control itself" : @"Protected process", @"lock", 0);
-            } else {
+            NSUInteger stopped = 0;
+            for (size_t i = 0; i < count; i++) {
+                const MenuProcess *m = &members[i];
+                RasterTarget *p = [RasterTarget new];
+                p->title = m == target ? title : processTitle(@(m->name), m->pid);
+                int err = raster_process_token(m->pid, m->start, &p->token, &p->stopped);
+                if (err) {
+                    NSString *reason = err == ESRCH ? @"Process has exited"
+                        : m->pid == getpid() ? @"Raster can’t control itself" : @"Protected process";
+                    [skipped addObject:[NSString stringWithFormat:@"%@ — %@", p->title, reason]];
+                    if (m == target) item(reason, @"lock", 0);
+                    continue;
+                }
+                if (m == target) main = p;
+                [targets addObject:p];
+                if (p->stopped) stopped++;
+            }
+            if (main) {
                 if (group) header(@"Main process only");
-                if (stopped) item(@"Resume", @"play", SIGCONT);
+                if (main->stopped) item(@"Resume", @"play", SIGCONT);
                 else item(@"Suspend", @"pause", SIGSTOP);
-                item(stopped ? @"Resume and Terminate…" : @"Terminate…", @"stop", SIGTERM);
+                item(main->stopped ? @"Resume and Terminate…" : @"Terminate…", @"stop", SIGTERM);
                 item(@"Kill…", @"xmark.octagon", SIGKILL);
+            }
+            if (group || selection) {
+                if (target) [menu addItem:NSMenuItem.separatorItem];
+                if (skipped.count) item([NSString stringWithFormat:@"%zu protected or exited", skipped.count], @"lock", 0);
+                if (targets.count) {
+                    NSUInteger running = targets.count - stopped;
+                    header(processCount(targets.count));
+                    // Negative tags distinguish batch actions from the main-process commands.
+                    if (running) item([NSString stringWithFormat:@"Suspend %@…", processCount(running)], @"pause", -SIGSTOP);
+                    if (stopped) item([@"Resume " stringByAppendingString:processCount(stopped)], @"play", -SIGCONT);
+                    item(selection ? @"Terminate Selected…" : @"Terminate All…", @"stop", -SIGTERM);
+                    item(selection ? @"Kill Selected…" : @"Kill All…", @"xmark.octagon", -SIGKILL);
+                }
             }
         }
         NSView *view = dashboard().contentView;
@@ -515,20 +610,26 @@ bool raster_process_menu(const char *name, const char *path, const MenuProcess *
             case Reveal:
                 if ([NSFileManager.defaultManager fileExistsAtPath:file])
                     [NSWorkspace.sharedWorkspace activateFileViewerSelectingURLs:@[[NSURL fileURLWithPath:file]]];
-                else processError(@"File unavailable", file);
+                else [processAlert(@"File unavailable", file, nil) beginSheetModalForWindow:dashboard() completionHandler:nil];
                 break;
-            case CopyName: copy = label; break;
             case CopyPath: copy = file; break;
-            case CopyPID:
-                if (target) copy = @(target->pid).stringValue;
+            case CopyName: case CopyPID:
+                if (choice.tag == CopyName && !selection) copy = label;
+                else if (target) copy = @(target->pid).stringValue;
                 else {
-                    NSMutableArray *pids = [NSMutableArray arrayWithCapacity:count];
-                    for (size_t i = 0; i < count; i++) [pids addObject:@(members[i].pid).stringValue];
-                    copy = [pids componentsJoinedByString:@" "];
+                    BOOL names = choice.tag == CopyName;
+                    NSMutableArray *values = [NSMutableArray arrayWithCapacity:count];
+                    for (size_t i = 0; i < count; i++)
+                        [values addObject:names ? @(members[i].name) : @(members[i].pid).stringValue];
+                    copy = [values componentsJoinedByString:names ? @"\n" : @" "];
                 }
                 break;
-            case SIGSTOP: case SIGCONT: signalProcess(title, token, (int)choice.tag, stopped); break;
-            case SIGTERM: case SIGKILL: confirmEnd(title, token, (int)choice.tag, stopped); break;
+            case SIGSTOP: case SIGCONT: case SIGTERM: case SIGKILL:
+                if (main) controlProcesses(@[main], nil, (int)choice.tag);
+                break;
+            case -SIGSTOP: case -SIGCONT: case -SIGTERM: case -SIGKILL:
+                if (targets.count) controlProcesses(targets, skipped, -(int)choice.tag);
+                break;
         }
         if (copy) {
             [NSPasteboard.generalPasteboard clearContents];
@@ -911,7 +1012,7 @@ void raster_readout(const char *value, double x, double y, double width, double 
         view.accessibilityElement = YES;
         view.accessibilityRole = NSAccessibilityGroupRole;
         view.accessibilityLabel = @"System usage";
-        view.accessibilityHelp = @"Command D switches devices. Command Shift D adds a device. Command J toggles the remote terminal. Command F searches. Tab changes the filter. Command 1 through 4 sorts available columns. Left and right browse history. Up and down select rows, then right expands and left collapses. Shift F10 opens process actions. Space pauses or returns to live.";
+        view.accessibilityHelp = @"Command D switches devices. Command Shift D adds a device. Command J toggles the remote terminal. Command F searches. Tab changes the filter. Command 1 through 4 sorts available columns. Left and right browse history. Up and down select rows, then right expands and left collapses. Command click toggles a row. Shift selects a range. Command A selects all results. Shift F10 opens process actions. Space pauses or returns to live.";
     }
     if (!value) {
         if (items.count > next) [items removeObjectsInRange:NSMakeRange(next, items.count - next)];

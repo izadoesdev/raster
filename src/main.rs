@@ -1,11 +1,13 @@
 mod cli;
 mod graphics;
 mod remote;
+mod selection;
 mod stats;
 mod updates;
 
 use gpui::{prelude::*, *};
 use graphics::{Icons, graph, meter, readout, shadow, tween};
+use selection::{Row, Search, Selection, expanded};
 use stats::{Pressure, Report, Sample, Usage};
 use std::{
     cell::Cell,
@@ -427,8 +429,9 @@ struct Raster {
     sort: Column,
     descending: bool,
     expanded: HashMap<Arc<str>, bool>,
-    rows: Vec<(usize, Option<usize>)>,
-    cursor: Option<(Arc<str>, Option<i32>)>,
+    rows: Vec<Row>,
+    search: Search,
+    selection: Selection,
     scroll: UniformListScrollHandle,
     peak: f64,
 }
@@ -483,7 +486,8 @@ impl Raster {
             descending: true,
             expanded: HashMap::new(),
             rows: Vec::new(),
-            cursor: None,
+            search: Search::new(""),
+            selection: Selection::default(),
             scroll: UniformListScrollHandle::default(),
             peak: 0.,
         }
@@ -518,7 +522,7 @@ impl Raster {
                         .switch(current.as_ref(), v.device.as_ref(), forget);
                     v.rows.clear();
                     v.expanded.clear();
-                    v.cursor = None;
+                    v.selection = Selection::default();
                     v.scroll = UniformListScrollHandle::default();
                     v.query.clear();
                     v.filter = Filter::All;
@@ -822,10 +826,7 @@ impl Raster {
                 left.cmp(right)
             }
         };
-        let q = self.query.trim().to_lowercase();
-        let pid = q.parse::<i32>().ok().filter(|pid| pid.to_string() == q);
-        let matches =
-            |p: &stats::Process| Some(p.pid) == pid || p.name().to_lowercase().contains(&q);
+        self.search = Search::new(&self.query);
         self.rows.clear();
         self.peak = 0.;
         for (i, g) in report.groups.iter().enumerate() {
@@ -834,15 +835,15 @@ impl Raster {
             {
                 continue;
             }
-            let direct = q.is_empty() || g.name().to_lowercase().contains(&q);
-            if !direct && !g.members.iter().any(matches) {
+            let direct = self.search.group(g);
+            if !direct && !g.members.iter().any(|p| self.search.matches(p)) {
                 continue;
             }
             self.peak = self.peak.max(metric.value(g.usage).unwrap_or_default());
             self.rows.push((i, None));
             if g.members.len() > 1 && self.expanded.get(&g.key).copied().unwrap_or(!direct) {
                 for (j, p) in g.members.iter().enumerate() {
-                    if direct || matches(p) {
+                    if direct || self.search.matches(p) {
                         self.rows.push((i, Some(j)));
                     }
                 }
@@ -865,45 +866,73 @@ impl Raster {
                 .then_with(|| a.pid.cmp(&b.pid))
         });
         if reset_scroll {
-            self.cursor = None;
+            self.selection = Selection::default();
             self.scroll.scroll_to_item_strict(0, ScrollStrategy::Top);
+        } else {
+            self.selection.refresh(report, &self.rows, &self.search);
         }
     }
 
-    fn selected(&self, group: &stats::Group, child: Option<&stats::Process>) -> bool {
-        self.cursor
-            .as_ref()
-            .is_some_and(|(key, pid)| key == &group.key && *pid == child.map(|p| p.pid))
+    fn select_row(&mut self, index: usize, modifiers: Modifiers, cx: &mut Context<Self>) {
+        let Some(report) = self.history.current() else {
+            return;
+        };
+        self.searching = false;
+        self.selection
+            .select(report, &self.rows, &self.search, index, modifiers);
+        cx.notify();
     }
 
     fn toggle_group(&mut self, key: Arc<str>, expanded: bool, cx: &mut Context<Self>) {
         self.searching = false;
-        self.cursor = None;
         self.expanded.insert(key, !expanded);
         self.rebuild(false);
         cx.notify();
     }
 
+    fn select_all_rows(&mut self, cx: &mut Context<Self>) {
+        if let Some(report) = self.history.current() {
+            self.selection.all(report, &self.rows, &self.search);
+            self.searching = false;
+            cx.notify();
+        }
+    }
+
+    fn selection_menu(&mut self, position: Point<Pixels>, cx: &mut Context<Self>) {
+        if let Some(report) = self.history.frames.get(self.history.index())
+            && let Some(index) = self.selection.index(report, &self.rows)
+        {
+            self.row_menu(report.clone(), index, position, cx);
+        }
+    }
+
     fn row_menu(
         &mut self,
         report: Arc<Report>,
-        (i, j): (usize, Option<usize>),
-        expanded: bool,
+        index: usize,
         position: Point<Pixels>,
         cx: &mut Context<Self>,
     ) {
         if !self
             .history
             .frames
-            .iter()
-            .any(|frame| Arc::ptr_eq(frame, &report))
+            .get(self.history.index())
+            .is_some_and(|frame| Arc::ptr_eq(frame, &report))
         {
             return;
         }
-        let group = &report.groups[i];
-        self.cursor = Some((group.key.clone(), j.map(|n| group.members[n].pid)));
+        let Some(&row) = self.rows.get(index) else {
+            return;
+        };
+        if !self.selection.includes(&report, row, &self.search)
+            || (expanded(&self.rows, index) && !self.selection.contains(&report, row, &self.search))
+        {
+            self.select_row(index, Modifiers::default(), cx);
+        }
         self.searching = false;
-        cx.notify();
+        let selection = self.selection.clone();
+        let expanded = expanded(&self.rows, index);
+        let (i, j) = row;
         let local = self.device.is_none();
         let live = self.history.selected.is_none()
             && self.sampling.is_some()
@@ -912,28 +941,29 @@ impl Raster {
         // Keep the painted row while the live list resorts underneath AppKit's menu.
         cx.spawn(async move |view, cx| {
             let group = &report.groups[i];
-            if graphics::process_menu(group, j, expanded, local, live, position) {
+            if graphics::process_menu(
+                group,
+                j,
+                expanded,
+                selection.targets(&report),
+                local,
+                live,
+                position,
+            ) {
                 let _ = view.update(cx, |v, cx| v.toggle_group(group.key.clone(), expanded, cx));
             }
         })
         .detach();
     }
 
-    fn selected_index(&self, report: &Report) -> Option<usize> {
-        self.rows.iter().position(|&(i, j)| {
-            let g = &report.groups[i];
-            self.selected(g, j.map(|n| &g.members[n]))
-        })
-    }
-
-    fn navigate(&mut self, key: &str, cx: &mut Context<Self>) {
+    fn navigate(&mut self, key: &str, shift: bool, cx: &mut Context<Self>) {
         let Some(r) = self.history.current() else {
             return;
         };
         if self.rows.is_empty() {
             return;
         }
-        let current = self.selected_index(r);
+        let current = self.selection.index(r, &self.rows);
         let mut index = match (key, current) {
             ("down", Some(i)) => (i + 1).min(self.rows.len() - 1),
             ("up", Some(i)) => i.saturating_sub(1),
@@ -948,7 +978,16 @@ impl Raster {
                 .rposition(|row| row.1.is_none())
                 .unwrap_or(0);
         }
-        self.cursor = Some((g.key.clone(), self.rows[index].1.map(|n| g.members[n].pid)));
+        self.selection.select(
+            r,
+            &self.rows,
+            &self.search,
+            index,
+            Modifiers {
+                shift,
+                ..Modifiers::default()
+            },
+        );
         self.searching = false;
         if !parent && matches!(key, "left" | "right") && g.members.len() > 1 {
             self.expanded.insert(g.key.clone(), key == "right");
@@ -976,7 +1015,8 @@ impl Raster {
         };
         self.sort = column;
         self.searching = false;
-        self.rebuild(true);
+        self.rebuild(false);
+        self.scroll.scroll_to_item_strict(0, ScrollStrategy::Top);
         cx.notify();
     }
 
@@ -1056,6 +1096,7 @@ impl Raster {
                     cx.notify();
                     return;
                 }
+                "a" => return self.select_all_rows(cx),
                 "c" | "x" if replace => {
                     cx.write_to_clipboard(ClipboardItem::new_string(self.query.clone()));
                     if k.key == "c" {
@@ -1081,6 +1122,11 @@ impl Raster {
             }
         } else if !k.modifiers.control {
             match k.key.as_str() {
+                "escape" if !self.searching && self.selection.len() > 0 => {
+                    self.selection = Selection::default();
+                    cx.notify();
+                    return;
+                }
                 "escape" if self.history.selected.is_some() && !self.searching => {
                     self.history.resume();
                 }
@@ -1089,24 +1135,12 @@ impl Raster {
                     self.searching = false;
                 }
                 "f10" if k.modifiers.shift && !self.searching => {
-                    let Some(report) = self.history.frames.get(self.history.index()) else {
-                        return;
-                    };
-                    if let Some(index) = self.selected_index(report) {
-                        let size = window.viewport_size();
-                        self.row_menu(
-                            report.clone(),
-                            self.rows[index],
-                            self.expanded_at(index),
-                            point(size.width / 2., size.height / 2.),
-                            cx,
-                        );
-                    }
-                    return;
+                    let size = window.viewport_size();
+                    return self.selection_menu(point(size.width / 2., size.height / 2.), cx);
                 }
                 "enter" => self.searching = false,
-                "up" | "down" => return self.navigate(&k.key, cx),
-                "left" | "right" if !self.searching && self.cursor.is_none() => {
+                "up" | "down" => return self.navigate(&k.key, k.modifiers.shift, cx),
+                "left" | "right" if !self.searching && self.selection.len() == 0 => {
                     let i = self.history.index();
                     let metric = self
                         .history
@@ -1121,7 +1155,9 @@ impl Raster {
                     }
                     self.history.resume();
                 }
-                "left" | "right" if !self.searching => return self.navigate(&k.key, cx),
+                "left" | "right" if !self.searching => {
+                    return self.navigate(&k.key, k.modifiers.shift, cx);
+                }
                 "backspace" if replace => self.query.clear(),
                 "backspace" => {
                     self.query.pop();
@@ -1746,12 +1782,6 @@ impl Raster {
             }))
     }
 
-    fn expanded_at(&self, index: usize) -> bool {
-        self.rows
-            .get(index + 1)
-            .is_some_and(|(i, j)| *i == self.rows[index].0 && j.is_some())
-    }
-
     fn row(
         &self,
         index: usize,
@@ -1766,13 +1796,20 @@ impl Raster {
         let group = &report.groups[group_index];
         let report = report.clone();
         let child = child_index.map(|j| &group.members[j]);
-        let expanded = self.expanded_at(index);
+        let expanded = expanded(&self.rows, index);
         let stopped = child.map_or_else(|| group.members.iter().any(|p| p.stopped), |p| p.stopped);
         let multi = group.members.len() > 1 && child.is_none();
         let name = child.map_or_else(|| group.name(), |p| p.name());
         let usage = child.map_or(group.usage, |p| p.usage);
         let pid = child.unwrap_or(&group.members[0]).pid;
-        let selected = self.selected(group, child);
+        let selected = self
+            .selection
+            .contains(&report, self.rows[index], &self.search);
+        let partial = multi
+            && !selected
+            && self
+                .selection
+                .includes(&report, self.rows[index], &self.search);
         let mut spoken = self.detail(Detail::Cell(index, Column::Name));
         spoken.reserve(24 + columns.len() * 20);
         if multi {
@@ -1784,6 +1821,8 @@ impl Raster {
         }
         if selected {
             spoken.push_str(", selected");
+        } else if partial {
+            spoken.push_str(", partially selected");
         }
         let key = group.key.clone();
         let id = child.map_or_else(
@@ -1884,24 +1923,37 @@ impl Raster {
             .when(child.is_some(), |d| d.bg(rgb(0x101113)))
             .when(multi && expanded, |d| d.bg(rgb(0x202126)))
             .hover(|s| s.bg(rgb(0x24262a)))
+            .when(partial, |d| d.bg(rgb(0x192535)))
             .when(selected, |d| d.bg(rgb(0x233550)))
+            .when(multi, |d| d.cursor_pointer())
             .on_mouse_down(
                 MouseButton::Right,
-                cx.listener(move |v, e: &MouseDownEvent, _, cx| {
-                    v.row_menu(
-                        report.clone(),
-                        (group_index, child_index),
-                        expanded,
-                        e.position,
-                        cx,
-                    );
+                cx.listener({
+                    let report = report.clone();
+                    move |v, e: &MouseDownEvent, _, cx| {
+                        if v.rows.get(index) == Some(&(group_index, child_index)) {
+                            v.row_menu(report.clone(), index, e.position, cx);
+                        }
+                    }
                 }),
             )
-            .when(multi, |d| {
-                d.cursor_pointer().on_click(cx.listener(move |v, _, _, cx| {
+            .on_click(cx.listener(move |v, e: &ClickEvent, _, cx| {
+                if v.rows.get(index) != Some(&(group_index, child_index))
+                    || !v
+                        .history
+                        .frames
+                        .get(v.history.index())
+                        .is_some_and(|current| Arc::ptr_eq(current, &report))
+                {
+                    return;
+                }
+                let mods = e.modifiers();
+                if multi && !mods.platform && !mods.shift {
                     v.toggle_group(key.clone(), expanded, cx);
-                }))
-            })
+                } else {
+                    v.select_row(index, mods, cx);
+                }
+            }))
             .child(
                 label
                     .id("label")
@@ -1940,7 +1992,7 @@ impl Raster {
         div().w_full().h(px(height)).child(content)
     }
 
-    fn footer(&self, compact: bool) -> Div {
+    fn footer(&self, compact: bool, cx: &mut Context<Self>) -> Div {
         line()
             .px(px(if compact { 10. } else { 16. }))
             .h(px(29.))
@@ -1959,6 +2011,8 @@ impl Raster {
                     } else {
                         "SSH shell".into()
                     }
+                } else if self.selection.len() > 1 {
+                    format!("{} selected", self.selection.len())
                 } else if !r.network_ok && self.device.is_none() {
                     "App network unavailable".into()
                 } else if !self.query.is_empty() || self.filter != Filter::All {
@@ -1986,6 +2040,26 @@ impl Raster {
                 if m.battery >= 0 {
                     write!(summary, ", Battery {}%", m.battery).unwrap();
                 }
+                let actions = !self.terminal && self.selection.len() > 1;
+                let select_all =
+                    !self.terminal && !self.query.trim().is_empty() && self.rows.len() > 1;
+                let status = line()
+                    .id("selection-actions")
+                    .gap(px(7.))
+                    .child(status)
+                    .when(actions || select_all, |d| {
+                        d.cursor_pointer()
+                            .text_color(rgb(BLUE))
+                            .hover(|d| d.text_color(rgb(TEXT)))
+                            .child(if actions { "Actions ▾" } else { "Select all" })
+                            .on_click(cx.listener(move |v, e: &ClickEvent, _, cx| {
+                                if actions {
+                                    v.selection_menu(e.position(), cx);
+                                } else {
+                                    v.select_all_rows(cx);
+                                }
+                            }))
+                    });
                 d.child(readout(Some(summary))).child(status).child(
                     line()
                         .gap(px(if compact { 10. } else { 17. }))
@@ -2162,7 +2236,7 @@ impl Render for Raster {
                     d.child(list)
                 }
             })
-            .child(self.footer(compact))
+            .child(self.footer(compact, cx))
             .child(readout(None))
     }
 }
@@ -2254,6 +2328,90 @@ mod tests {
             ]
         });
         Sample::remote(frame.to_string().as_bytes()).unwrap()
+    }
+
+    fn grouped_processes() -> Report {
+        let sample = serde_json::json!({
+            "uptime": 100, "cores": 2, "ram": 16384, "used": 8000, "cpu": [100,100],
+            "processes": [
+                [1, "build", 11, 0, 3000, null, true],
+                [2, "build", 12, 0, 1000, null, true],
+                [3, "shell", 13, 0, 2000, null, true]
+            ]
+        });
+        let mut report = Sample::remote(sample.to_string().as_bytes())
+            .unwrap()
+            .report(None);
+        report.groups.sort_by_key(|g| g.name().to_owned());
+        report
+    }
+
+    #[test]
+    fn multiple_selection_tracks_processes_through_sort_refresh_and_pid_reuse() {
+        use super::{Search, Selection};
+        use gpui::Modifiers;
+
+        let mut report = grouped_processes();
+        let rows = [(0, None), (0, Some(0)), (0, Some(1)), (1, None)];
+        let search = Search::new("");
+        let mut selection = Selection::default();
+        selection.select(&report, &rows, &search, 1, Modifiers::default());
+        selection.select(&report, &rows, &search, 3, Modifiers::command());
+        assert_eq!(selection.len(), 2);
+        assert!(!selection.contains(&report, rows[0], &search));
+        assert!(selection.contains(&report, rows[1], &search));
+        selection.select(&report, &rows, &search, 1, Modifiers::command());
+        assert_eq!(selection.targets(&report)[0].pid, 3);
+
+        let reordered = [rows[3], rows[0], rows[2], rows[1]];
+        selection.refresh(&report, &reordered, &search);
+        assert_eq!(selection.index(&report, &reordered), Some(0));
+        selection.select(&report, &reordered, &search, 2, Modifiers::shift());
+        assert_eq!(selection.len(), 2);
+        assert!(!selection.includes(&report, rows[1], &search));
+        selection.select(&report, &reordered, &search, 3, Modifiers::shift());
+        assert_eq!(selection.len(), 3);
+        selection.select(&report, &reordered, &search, 2, Modifiers::shift());
+        assert_eq!(selection.len(), 2);
+        report.groups[0].members[1].start += 1;
+        selection.refresh(&report, &reordered, &search);
+        assert_eq!(selection.len(), 1);
+        assert_eq!(selection.targets(&report)[0].pid, 3);
+    }
+
+    #[test]
+    fn select_all_limits_helpers_to_matches_and_excludes_new_group_members() {
+        use super::{Search, Selection};
+        let mut report = grouped_processes();
+        let group = &mut report.groups[0];
+        group.members[0].path = "/bin/node".into();
+        report.groups[1].members[0].path = "/opt/bin/node".into();
+        let search = Search::new(" NoDe ");
+        let mut selection = Selection::default();
+        let rows = [(0, None), (0, Some(0)), (1, None)];
+        selection.all(&report, &rows, &search);
+        assert_eq!(selection.len(), 2);
+        assert!(
+            selection
+                .targets(&report)
+                .iter()
+                .all(|p| p.name() == "node")
+        );
+        let by_pid = Search::new(&report.groups[0].members[1].pid.to_string());
+        selection.all(&report, &rows[..1], &by_pid);
+        assert_eq!(selection.len(), 1);
+        assert_eq!(selection.targets(&report)[0].name(), "build");
+
+        let search = Search::new("");
+        selection.all(&report, &rows[..1], &search);
+        let newcomer = report.groups[1].members.pop().unwrap();
+        report.groups[0].members.push(newcomer);
+        selection.refresh(&report, &rows[..1], &search);
+        assert_eq!(selection.len(), 2);
+        assert!(!selection.contains(&report, rows[0], &search));
+        assert!(selection.targets(&report).iter().all(|p| p.pid != 3));
+        selection.refresh(&report, &[], &search);
+        assert!(selection.targets(&report).is_empty());
     }
 
     #[test]
