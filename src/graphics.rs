@@ -149,6 +149,10 @@ impl Asset for AppIcon {
     type Source = Arc<str>;
     type Output = Arc<RenderImage>;
 
+    #[expect(
+        clippy::manual_async_fn,
+        reason = "async fn captures the non-Send GPUI App reference"
+    )]
     fn load(path: Arc<str>, _: &mut App) -> impl Future<Output = Self::Output> + Send + 'static {
         async move { load_icon(&path, 0) }
     }

@@ -4,7 +4,7 @@ Raster is a native macOS resource monitor built with Rust and [GPUI](https://www
 
 ## Install
 
-The [published build](https://github.com/izadoesdev/homebrew-tap/releases/latest) runs on Apple silicon with macOS Monterey or later.
+The [published build](https://github.com/izadoesdev/raster/releases/latest) runs on Apple silicon with macOS Monterey or later.
 
 ```sh
 brew install --cask izadoesdev/tap/raster
@@ -149,4 +149,4 @@ The [Rust UI](src/main.rs) uses [AppKit and Core Animation](src/macos.m) for nat
 
 ## License
 
-Raster is available under the [MIT License](LICENSE). Dependencies retain their own licenses. Each [binary release](https://github.com/izadoesdev/homebrew-tap/releases/latest) includes a separate third-party notices file.
+Raster is available under the [MIT License](LICENSE). Dependencies retain their own licenses. Each [binary release](https://github.com/izadoesdev/raster/releases/latest) includes a separate third-party notices file.
