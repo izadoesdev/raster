@@ -55,6 +55,8 @@ impl Log {
         let follows = self.latest.as_ref().is_some_and(|last| r.follows(last));
         self.latest = Some(Report {
             groups: Vec::new(),
+            core_load: Vec::new(),
+            fans: Vec::new(),
             ..*r
         });
         self.times.push_back((now, follows, r.gpu_ok));

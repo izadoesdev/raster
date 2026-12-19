@@ -135,11 +135,13 @@ Raster keeps recording the selected device once a second when you minimize the d
 
 The charts keep 60 detailed readings per device. The CLI keeps five minutes of app totals in memory. Switching devices leaves a gap on the previous device. Press **⌘P** while live to pause recording. Quitting clears the history.
 
-## Hardware details
+## Hardware tab
 
-On **This Mac**, click the chip name (ⓘ in a narrow window) or press **⌘I**. Expand the panel even after a spike and scrub the charts to see the CPU and GPU readings from that second. Hover over the panel for maximum clock speeds.
+On **This Mac**, switch between **Processes** and **Hardware** with **⌘I**. Both tabs follow the same recording. Click or drag a chart, or use **←** and **→** to step through samples. Switch tabs to check the apps at that exact time. Click **Live** or press **⌘P** to catch up.
 
-Raster shows the chip models, core counts and the GPU’s use of shared memory. On supported Apple silicon Macs, it estimates clock speeds from time spent at each active frequency for performance cores, efficiency cores and the GPU. Temperatures average the available CPU or GPU sensors. These readings use undocumented macOS interfaces. A dash means the reading is unavailable, including clocks before the first full interval.
+Each heatmap row is one logical CPU core in macOS order. Brighter cells mean more time busy. The percentages at the right follow the selected sample. The charts below show average CPU and GPU sensor temperatures, macOS thermal state and each fan’s actual RPM. The thermal state is reported by macOS and does not establish whether the chip is throttling.
+
+The detail rows include GPU renderer and tiler activity, shared GPU memory, wired and compressed memory, and battery power and cycle count. Raster omits readings it cannot get. Some sensors use undocumented macOS interfaces and availability varies by Mac. Breaks in a recording stay blank.
 
 ## Connect a device
 

@@ -36,31 +36,68 @@ pub struct Machine {
 #[derive(Clone, Copy)]
 pub struct Hardware {
     pub gpu_memory: u64,
+    pub wired: u64,
+    pub compressed: u64,
     pub performance: u32,
     pub efficiency: u32,
     pub gpu_cores: u32,
-    pub mhz: [u32; 3],
-    pub max_mhz: [u32; 3],
+    pub renderer: i32,
+    pub tiler: i32,
+    pub cycles: i32,
+    thermal: i32,
+    power: i32,
     pub celsius: [f32; 2],
     gpu_name: [u8; 96],
 }
 
 impl Hardware {
-    pub fn gpu_name(&self) -> &str {
-        match std::str::from_utf8(&self.gpu_name)
-            .unwrap_or_default()
-            .trim_end_matches('\0')
-        {
-            "" => "—",
-            name => name,
+    fn unavailable() -> Self {
+        Self {
+            gpu_memory: u64::MAX,
+            renderer: -1,
+            tiler: -1,
+            cycles: -1,
+            thermal: -1,
+            ..unsafe { mem::zeroed() }
+        }
+    }
+
+    pub fn gpu_name(&self) -> Option<&str> {
+        let name = std::str::from_utf8(&self.gpu_name)
+            .ok()?
+            .trim_end_matches('\0');
+        (!name.is_empty()).then_some(name)
+    }
+
+    pub fn thermal(&self) -> Option<&'static str> {
+        match self.thermal {
+            0 => Some("Nominal"),
+            1 => Some("Fair"),
+            2 => Some("Serious"),
+            3 => Some("Critical"),
+            _ => None,
+        }
+    }
+
+    pub fn power(&self) -> Option<&'static str> {
+        match self.power {
+            1 => Some("Battery"),
+            2 => Some("AC power"),
+            3 => Some("Charging"),
+            4 => Some("AC · Not charging"),
+            _ => None,
         }
     }
 }
 
 unsafe extern "C" {
-    fn raster_machine(machine: *mut Machine, summary: bool) -> bool;
-    fn raster_prepare_clocks();
-    fn raster_sensors(machine: *mut Machine, previous: u64);
+    fn raster_machine(
+        machine: *mut Machine,
+        summary: bool,
+        context: *mut std::ffi::c_void,
+        core: extern "C" fn(*mut std::ffi::c_void, u64, u64),
+        fan: extern "C" fn(*mut std::ffi::c_void, f32),
+    ) -> bool;
     fn raster_gpu_times(
         context: *mut std::ffi::c_void,
         record: extern "C" fn(*mut std::ffi::c_void, i32, u64, u64),
@@ -241,6 +278,8 @@ pub struct Report {
     pub previous_tick: Option<f64>,
     pub machine: Machine,
     pub system: Usage,
+    pub core_load: Vec<Option<f32>>,
+    pub fans: Vec<Option<f32>>,
     pub groups: Vec<Group>,
     pub count: usize,
     pub network_ok: bool,
@@ -262,9 +301,16 @@ struct Counters {
     network: Pair,
 }
 
+#[derive(Default)]
+struct Sensors {
+    cores: Vec<Pair>,
+    fans: Vec<Option<f32>>,
+}
+
 pub struct Sample {
     pub timestamp: libc::time_t,
     machine: Machine,
+    sensors: Sensors,
     processes: HashMap<i32, Counters>,
     gpu: Option<GpuTimes>,
     pub network_ok: bool,
@@ -610,17 +656,44 @@ fn owner<'a>(p: &'a Counters, all: &'a HashMap<i32, Counters>) -> &'a str {
 
 impl Sample {
     pub fn system(summary: bool) -> Result<Self, &'static str> {
+        Self::local(summary, false)
+    }
+
+    fn local(summary: bool, dashboard: bool) -> Result<Self, &'static str> {
+        // The native sampler invokes both callbacks synchronously on this thread.
+        extern "C" fn core(context: *mut std::ffi::c_void, busy: u64, idle: u64) {
+            let sensors = unsafe { &mut *context.cast::<Sensors>() };
+            sensors.cores.push([busy, idle]);
+        }
+        extern "C" fn fan(context: *mut std::ffi::c_void, rpm: f32) {
+            let sensors = unsafe { &mut *context.cast::<Sensors>() };
+            sensors
+                .fans
+                .push((rpm.is_finite() && rpm >= 0.).then_some(rpm));
+        }
+        let mut sensors = Sensors::default();
+        let context = if dashboard {
+            (&raw mut sensors).cast()
+        } else {
+            std::ptr::null_mut()
+        };
         let mut machine: Machine = unsafe { mem::zeroed() };
-        if !unsafe { raster_machine(&mut machine, summary) } || machine.cores < 1 {
+        if !unsafe { raster_machine(&mut machine, summary, context, core, fan) }
+            || machine.cores < 1
+        {
             return Err("Cannot read hardware counters");
         }
-        Ok(Self::system_only(machine))
+        Ok(Self {
+            sensors,
+            ..Self::system_only(machine)
+        })
     }
 
     fn system_only(machine: Machine) -> Self {
         Self {
             timestamp: unsafe { libc::time(std::ptr::null_mut()) },
             machine,
+            sensors: Sensors::default(),
             processes: HashMap::new(),
             gpu: None,
             network_ok: false,
@@ -646,6 +719,7 @@ impl Sample {
             }
         }
         let mut m: Machine = unsafe { mem::zeroed() };
+        m.hardware = Hardware::unavailable();
         m.gpu = -1;
         m.ram = total.filter(|&n| n > 0)?;
         m.used = m.ram.checked_sub(available?)?;
@@ -657,14 +731,7 @@ impl Sample {
     }
 
     pub fn collect(previous: Option<&Self>) -> Result<Self, &'static str> {
-        // Subscribe before the first baseline so setup CPU time can't appear as a spike.
-        unsafe { raster_prepare_clocks() };
-        let mut sample = Self::system(false)?;
-        let baseline = previous
-            .filter(|s| sample.continuous(s))
-            .map_or(0, |s| s.machine.ticks);
-        unsafe { raster_sensors(&mut sample.machine, baseline) };
-        sample.read_processes(previous, true, true, true)
+        Self::local(false, true)?.read_processes(previous, true, true, true)
     }
 
     // A project snapshot needs working directories and footprints, not launch paths.
@@ -784,7 +851,7 @@ impl Sample {
             cores: s.cores,
             pressure: 0,
             chip: [0; 96],
-            hardware: unsafe { mem::zeroed() },
+            hardware: Hardware::unavailable(),
         };
         let mut processes = HashMap::with_capacity(s.processes.len());
         for (pid, Name(name), start, cpu_seconds, memory, disk, user) in s.processes {
@@ -817,11 +884,8 @@ impl Sample {
             }
         }
         Some(Self {
-            timestamp: unsafe { libc::time(std::ptr::null_mut()) },
-            machine,
             processes,
-            gpu: None,
-            network_ok: false,
+            ..Self::system_only(machine)
         })
     }
 
@@ -832,6 +896,23 @@ impl Sample {
 
     pub fn continuous(&self, earlier: &Self) -> bool {
         self.interval(earlier).is_some() && (0..=5).contains(&(self.timestamp - earlier.timestamp))
+    }
+
+    fn core_load(&self, previous: Option<&Self>) -> Vec<Option<f32>> {
+        let now = &self.sensors.cores;
+        let Some(old) =
+            previous.filter(|p| p.sensors.cores.len() == now.len() && self.continuous(p))
+        else {
+            return Vec::new();
+        };
+        now.iter()
+            .zip(&old.sensors.cores)
+            .map(|(current, earlier)| {
+                let busy = current[0].checked_sub(earlier[0])?;
+                let total = busy + current[1].checked_sub(earlier[1])?;
+                (total > 0).then(|| 100. * busy as f32 / total as f32)
+            })
+            .collect()
     }
 
     pub fn report(&self, previous: Option<&Self>) -> Report {
@@ -962,6 +1043,8 @@ impl Sample {
             previous_tick: prev.map(|s| s.machine.uptime()),
             machine: m,
             system,
+            core_load: self.core_load(prev),
+            fans: self.sensors.fans.clone(),
             groups,
             count: self.processes.len(),
             network_ok,
@@ -1175,6 +1258,7 @@ mod tests {
         machine.seconds_per_tick = 1.;
         let mut sample = Sample {
             machine,
+            sensors: Sensors::default(),
             timestamp: 100,
             gpu: None,
             network_ok: true,
@@ -1193,6 +1277,7 @@ mod tests {
         };
         let mut previous = Sample {
             machine,
+            sensors: Sensors::default(),
             timestamp: sample.timestamp,
             gpu: None,
             processes: HashMap::new(),
@@ -1332,8 +1417,30 @@ mod tests {
             assert!((0.0..=100.0).contains(&report.system.cpu.unwrap()));
             assert!(report.system.memory > 0 && report.machine.ram >= report.system.memory);
             assert!(report.groups.is_empty() && !report.network_ok);
+            assert!(report.core_load.is_empty() && report.fans.is_empty());
+            assert!(report.machine.hardware.thermal().is_none());
             first = second;
         }
+    }
+
+    #[test]
+    fn core_activity_keeps_idle_cores_and_rejects_stale_or_reset_counters() {
+        let mut old = Sample::local(false, true).unwrap();
+        let mut next = Sample::local(false, true).unwrap();
+        assert!(!old.sensors.cores.is_empty());
+        assert!(old.core_load(None).is_empty());
+        assert!(old.core_load(Some(&old)).is_empty());
+        next.sensors.cores.clone_from(&old.sensors.cores);
+        next.sensors.cores[0][1] += 3;
+        assert_eq!(next.core_load(Some(&old))[0], Some(0.));
+        next.sensors.cores[0][0] += 1;
+        assert_eq!(next.core_load(Some(&old))[0], Some(25.));
+        assert!(next.core_load(Some(&old))[1..].iter().all(Option::is_none));
+        next.sensors.cores[0][0] = 0;
+        old.sensors.cores[0][0] = 1;
+        assert_eq!(next.core_load(Some(&old))[0], None);
+        old.timestamp -= 6;
+        assert!(next.core_load(Some(&old)).is_empty());
     }
 
     #[test]
@@ -1357,7 +1464,6 @@ mod tests {
         };
         let pid = std::process::id() as i32;
         let first = Sample::collect(None).unwrap();
-        assert_eq!(first.machine.hardware.mhz, [0; 3]);
         let started = cpu_clock();
         let memory = vec![0xabu8; 16 * 1024 * 1024];
         let now = Instant::now();
@@ -1375,14 +1481,28 @@ mod tests {
         let report = second.report(Some(&first));
         std::hint::black_box(&memory);
         let hardware = report.machine.hardware;
-        for (mhz, max) in hardware.mhz.into_iter().zip(hardware.max_mhz) {
-            assert!(mhz == 0 || (100..=max).contains(&mhz));
-        }
+        assert_eq!(report.core_load.len(), second.sensors.cores.len());
+        assert!(report.core_load.iter().flatten().any(|v| *v > 0.));
+        assert!(
+            report
+                .core_load
+                .iter()
+                .flatten()
+                .all(|v| (0.0..=100.0).contains(v))
+        );
+        assert!(
+            report
+                .fans
+                .iter()
+                .flatten()
+                .all(|rpm| rpm.is_finite() && *rpm >= 0.)
+        );
+        assert!(hardware.wired > 0 && hardware.wired + hardware.compressed <= report.machine.ram);
+        assert!((-1..=100).contains(&hardware.renderer) && (-1..=100).contains(&hardware.tiler));
         for celsius in hardware.celsius {
             assert!(celsius == 0. || (10.0..130.0).contains(&celsius));
         }
         assert_eq!(hardware.gpu_name(), first.machine.hardware.gpu_name());
-        assert_eq!(hardware.max_mhz, first.machine.hardware.max_mhz);
         assert!(report.system.memory > 0 && report.system.memory <= report.machine.ram);
         assert!((0.0..=100.0).contains(&report.system.cpu.unwrap()));
         assert_eq!(
@@ -1409,8 +1529,5 @@ mod tests {
         );
         assert!((measured - elapsed).abs() < 0.08 && measured > 0.);
         assert!(growth > 12 * 1024 * 1024);
-        // Resuming without an interval must never reuse a clock reading.
-        let resumed = Sample::collect(None).unwrap();
-        assert_eq!(resumed.machine.hardware.mhz, [0; 3]);
     }
 }
