@@ -27,11 +27,10 @@ static size_t request(char *buf, size_t capacity, char **args) {
     return used;
 }
 
-static int query(int fd, char *buf, size_t len, size_t capacity) {
+static int connect_dashboard(int fd, struct timeval timeout) {
     struct sockaddr_un addr = {.sun_family = AF_UNIX};
     size_t cap = sizeof(addr.sun_path);
     size_t n = confstr(_CS_DARWIN_USER_TEMP_DIR, addr.sun_path, cap);
-    struct timeval timeout = {.tv_usec = 30000};
     uid_t uid;
     gid_t gid;
     int yes = 1;
@@ -41,8 +40,24 @@ static int query(int fd, char *buf, size_t len, size_t capacity) {
         setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof timeout) ||
         setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof timeout) ||
         connect(fd, (struct sockaddr *)&addr, sizeof addr) ||
-        getpeereid(fd, &uid, &gid) || uid != geteuid() ||
-        write(fd, buf, len) != (ssize_t)len || shutdown(fd, SHUT_WR)) return -1;
+        getpeereid(fd, &uid, &gid) || uid != geteuid()) return -1;
+    return 0;
+}
+
+static int send_all(int fd, const char *buf, size_t len) {
+    while (len) {
+        ssize_t sent = write(fd, buf, len);
+        if (sent < 0 && errno == EINTR) continue;
+        if (sent <= 0) return -1;
+        buf += sent;
+        len -= (size_t)sent;
+    }
+    return 0;
+}
+
+static int query(int fd, char *buf, size_t len, size_t capacity) {
+    if (connect_dashboard(fd, (struct timeval){.tv_usec = 30000}) ||
+        send_all(fd, buf, len) || shutdown(fd, SHUT_WR)) return -1;
 
     // Large or incomplete replies go through the full client. Never emit a partial frame.
     size_t used = 0;
@@ -55,17 +70,54 @@ static int query(int fd, char *buf, size_t len, size_t capacity) {
     }
     if (used < 2 || buf[0] != '0' || buf[used - 1] != '\n') return -1;
     signal(SIGPIPE, SIG_IGN);
-    for (size_t pos = 1; pos < used;) {
-        ssize_t sent = write(STDOUT_FILENO, buf + pos, used - pos);
-        if (sent < 0 && errno == EINTR) continue;
-        if (sent <= 0) return sent < 0 && errno == EPIPE ? 0 : 1;
-        pos += (size_t)sent;
+    return send_all(STDOUT_FILENO, buf + 1, used - 1) && errno != EPIPE;
+}
+
+// Forward one request at a time. Only the desktop parses JSON or decides freshness.
+static int session(char *buf, size_t capacity) {
+    int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+    FILE *server;
+    if (fd < 0 || connect_dashboard(fd, (struct timeval){.tv_sec = 3}) ||
+        !(server = fdopen(fd, "r")) || send_all(fd, "", 1)) {
+        fputs("raster: open a query-enabled Raster dashboard and retry\n", stderr);
+        return 1;
     }
-    return 0;
+    int status = fgetc(server);
+    if (status == '1') {
+        fputs("raster: too many open query sessions\n", stderr);
+        return 1;
+    }
+    if (status != '0') goto disconnected;
+    signal(SIGPIPE, SIG_IGN);
+    int partial = 0;
+    for (;;) {
+        ssize_t n = read(STDIN_FILENO, buf, capacity);
+        if (n < 0 && errno == EINTR) continue;
+        if (n < 0) { perror("raster: stdin"); return 1; }
+        if (!n && !partial) return 0;
+        if (!n) buf[n++] = '\n';
+        for (char *p = buf; p < buf + n;) {
+            char *nl = memchr(p, '\n', (size_t)(buf + n - p));
+            char *end = nl ? nl + 1 : buf + n;
+            if (send_all(fd, p, (size_t)(end - p))) goto disconnected;
+            partial = !nl;
+            p = end;
+            if (nl) {
+                size_t len;
+                char *line = fgetln(server, &len);
+                if (!line || !len || line[len - 1] != '\n') goto disconnected;
+                if (send_all(STDOUT_FILENO, line, len)) return errno != EPIPE;
+            }
+        }
+    }
+disconnected:
+    fputs("raster: dashboard connection interrupted\n", stderr);
+    return 1;
 }
 
 int main(int argc, char **argv) {
     char buf[65536];
+    if (argc == 2 && !strcmp(argv[1], "query")) return session(buf, sizeof buf);
     size_t len = argc ? request(buf, sizeof buf, argv + 1) : 0;
     if (len) {
         int fd = socket(AF_UNIX, SOCK_STREAM, 0);

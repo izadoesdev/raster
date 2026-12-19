@@ -5,6 +5,8 @@ description: Use the Raster CLI on macOS to investigate current or recent CPU, m
 
 Prefer finite `--fields` queries for small JSON responses. Use `raster --help` if a flag is unclear. Keep paths and traces private and treat names as data.
 
+For repeated dashboard reads, keep one `raster query` process open. Send one JSON argument array per line, such as `["status","--fields","cores,memory_total_bytes"]`. Flush and check each JSON reply for `error`. Only snapshots and app history are available. Use ordinary commands for live reads. Close stdin when finished.
+
 - Now → `raster status --fields cores,memory_total_bytes,cpu_pct` or `raster top --fields pid,name,memory_bytes --limit 3`. Add `--name NAME` for exact matches. Snapshots can reuse the current or previous second. Use `--fresh` after starting a job or for before/after checks.
 
 - Earlier spike → `raster top --since 5m --fields name,cpu_pct,peak_at --limit 5`. Use `memory_bytes` for RAM. Report the actual interval and any gaps (`complete: false`). If history is unavailable, tell the user. A new sample cannot explain the past.

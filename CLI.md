@@ -3,13 +3,14 @@
     raster status                      System totals (also the default)
     raster top                         Top 10 apps by CPU, including helpers
     raster devices                     List saved SSH targets without connecting
+    raster query                       Read dashboard queries from stdin until EOF
     raster status --all                This Mac and every saved SSH target
     raster diff [--json] BEFORE AFTER  Compare two JSON snapshots or profiles
     raster run [--max-memory SIZE] [--json] -- PROGRAM ...   Profile locally
     raster --version                   Show version
 
 Add --json for one JSON object per line. Errors go to stderr except as below.
-Only --since requires the desktop app. No command starts it or a daemon.
+Only --since and query require the desktop app. No command starts it or a daemon.
 For a smaller result, use --fields KEY,KEY on status or top. It implies JSON.
 Status selects system keys. Top selects row keys and omits the system summary.
 On top, pid selects processes, path selects Git projects, and a single metric
@@ -32,6 +33,21 @@ Projects, --all, --peak, --delta and streams always sample live.
 CPU and I/O need two samples. Live Mac and Linux snapshots start ~400 ms
 apart. Streams repeat every second except remote status (~3 seconds).
 Windows snapshots use the remote stream interval.
+
+## Repeated dashboard reads
+
+With the bundled CLI, keep one raster query process open. Send one JSON array
+of arguments per line, flush, then read one JSON reply per line. For example
+
+    ["status","--fields","cores,memory_total_bytes"]
+    ["top","--fields","pid,memory_bytes","--limit","3"]
+
+Only status and top snapshots or top --since are supported. Each line checks
+the dashboard again. A missing or stale sample returns {"error":"..."}.
+Use a normal CLI call for live sampling. The session never opens SSH or
+executes a command. Lines over 64 KiB including newline return an error.
+Check every reply for error. Close stdin to exit. A broken connection or
+failure to open one of the 16 sessions exits nonzero.
 
 ## Top options
 

@@ -66,6 +66,8 @@ fn execute(args: &[OsString]) -> Result<i32> {
         write!(out, "{HELP}")?;
     } else if cmd == "--version" && rest.is_empty() {
         writeln!(out, "raster {}", env!("CARGO_PKG_VERSION"))?;
+    } else if cmd == "query" {
+        return Err("Use the bundled raster query command without arguments".into());
     } else if cmd == "run" {
         return profile(rest);
     } else if cmd == "diff" {
@@ -118,7 +120,7 @@ fn execute(args: &[OsString]) -> Result<i32> {
         }
         smol::block_on(query.sample(&mut out))?;
     } else {
-        return Err("Expected status, top, devices, diff or run".into());
+        return Err("Expected status, top, devices, query, diff or run".into());
     }
     Ok(0)
 }

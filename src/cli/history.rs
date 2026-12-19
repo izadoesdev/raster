@@ -2,7 +2,7 @@ use super::{Column, Device, Query, Report, Result, Row, Sample, Totals, positive
 use std::{
     collections::{HashMap, VecDeque},
     fs::{self, File},
-    io::{Read, Write},
+    io::{BufRead, BufReader, Read, Write},
     net::Shutdown,
     os::unix::{
         ffi::OsStrExt,
@@ -16,6 +16,7 @@ use std::{
 };
 
 const SECONDS: i64 = 300;
+const MAX_REQUEST: u64 = 65536;
 const NO_DATA: &str =
     "No app readings in this window. Show the Raster dashboard on this device to collect readings";
 
@@ -171,14 +172,36 @@ impl Archive {
             .name("Raster history".into())
             .spawn(move || {
                 let _lock = lock;
-                for mut stream in socket.incoming().flatten() {
+                let sessions = Arc::new(smol::lock::Semaphore::new(16));
+                for stream in socket.incoming().flatten() {
                     if check_peer(&stream, Duration::from_secs(3)).is_err() {
                         continue;
                     }
+                    let mut input = BufReader::new(stream);
+                    // Ordinary commands start with "status" or "top". A leading NUL
+                    // opens a session, which must never hold up the snapshot listener.
+                    let Ok([first, ..]) = input.fill_buf() else {
+                        continue;
+                    };
+                    if *first == 0 {
+                        input.consume(1);
+                        if let Some(slot) = sessions.try_acquire_arc() {
+                            let archive = reader.clone();
+                            let _ = std::thread::Builder::new()
+                                .name("Raster query".into())
+                                .spawn(move || {
+                                    let _slot = slot;
+                                    let _ = archive.session(input);
+                                });
+                        } else {
+                            let _ = input.get_mut().write_all(b"1");
+                        }
+                        continue;
+                    }
                     let response = reader
-                        .reply(&mut stream)
+                        .reply(&mut input)
                         .unwrap_or_else(|e| format!("1{e}").into_bytes());
-                    let _ = stream.write_all(&response);
+                    let _ = input.get_mut().write_all(&response);
                 }
             })?;
         Ok(archive)
@@ -233,20 +256,66 @@ impl Archive {
 
     fn reply(&self, stream: impl Read) -> Result<Vec<u8>> {
         let mut buf = String::new();
-        stream.take(65537).read_to_string(&mut buf)?;
-        if buf.len() > 65536 {
+        stream.take(MAX_REQUEST + 1).read_to_string(&mut buf)?;
+        if buf.len() > MAX_REQUEST as usize {
             return Err("History request too long".into());
         }
         let args = buf.strip_suffix('\0').ok_or("Incomplete request")?;
         let args: Vec<_> = args.split('\0').collect();
-        let [cmd @ ("status" | "top"), flags @ ..] = args.as_slice() else {
+        let mut out = vec![b'0'];
+        self.answer(&args, false, &mut out)?;
+        Ok(out)
+    }
+
+    fn session(&self, mut input: BufReader<UnixStream>) -> Result<()> {
+        input.get_ref().set_read_timeout(None)?;
+        input.get_mut().write_all(b"0")?;
+        let mut line = Vec::new();
+        let mut out = Vec::new();
+        loop {
+            line.clear();
+            out.clear();
+            let n = input
+                .by_ref()
+                .take(MAX_REQUEST + 1)
+                .read_until(b'\n', &mut line)?;
+            if n == 0 {
+                return Ok(());
+            }
+            let result = if n > MAX_REQUEST as usize {
+                if !line.ends_with(b"\n") {
+                    input.skip_until(b'\n')?;
+                }
+                Err("Input too long".into())
+            } else {
+                self.json_query(&line, &mut out)
+            };
+            if let Err(e) = result {
+                out.clear();
+                writeln!(out, "{}", serde_json::json!({"error":e.to_string()}))?;
+            }
+            input.get_mut().write_all(&out)?;
+        }
+    }
+
+    fn json_query(&self, line: &[u8], out: &mut Vec<u8>) -> Result<()> {
+        let args: Vec<String> = serde_json::from_slice(line)?;
+        if args.iter().any(|s| s.contains('\0')) {
+            return Err("Invalid NUL in argument".into());
+        }
+        let args: Vec<_> = args.iter().map(String::as_str).collect();
+        self.answer(&args, true, out)
+    }
+
+    fn answer(&self, args: &[&str], json: bool, out: &mut Vec<u8>) -> Result<()> {
+        let [cmd @ ("status" | "top"), flags @ ..] = args else {
             return Err("Expected status or top".into());
         };
-        let q = Query::parse(*cmd == "top", flags)?;
-        let mut out = vec![b'0'];
+        let mut q = Query::parse(*cmd == "top", flags)?;
+        q.json |= json;
         let now = unsafe { libc::time(std::ptr::null_mut()) };
         if q.since == 0 {
-            self.snapshot(&q, now, &mut out)?;
+            self.snapshot(&q, now, out)
         } else {
             self.0
                 .lock()
@@ -254,9 +323,8 @@ impl Archive {
                 .logs
                 .get(&host(q.device.as_ref()))
                 .ok_or(NO_DATA)?
-                .answer(q, now, &mut out)?;
+                .answer(q, now, out)
         }
-        Ok(out)
     }
 }
 
@@ -316,6 +384,42 @@ pub(super) fn request(cmd: &str, args: &[&str]) -> Result<Vec<u8>> {
         b'1' => Err(String::from_utf8_lossy(&data).into_owned().into()),
         _ => Err("Incomplete history response".into()),
     }
+}
+
+#[test]
+fn session_recovers_between_requests_without_running_live_commands() {
+    let (client, server) = UnixStream::pair().unwrap();
+    check_peer(&client, Duration::from_secs(3)).unwrap();
+    let worker = std::thread::spawn(move || {
+        Archive::default().session(BufReader::new(server)).unwrap();
+    });
+    let mut client = BufReader::new(client);
+    let mut ack = [0];
+    client.read_exact(&mut ack).unwrap();
+    assert_eq!(ack, *b"0");
+    let valid = br#"["status","--fields","cores"]"#;
+    for bad in [
+        &b"not json"[..],
+        br#"["run","--","true"]"#,
+        br#"["top","--fresh"]"#,
+        br#"["status","--watch"]"#,
+        br#"["top","--name","a\u0000b"]"#,
+        &vec![b'x'; MAX_REQUEST as usize + 5],
+    ] {
+        client
+            .get_mut()
+            .write_all(&[bad, b"\n", valid, b"\n"].concat())
+            .unwrap();
+        let mut reply = || {
+            let mut line = String::new();
+            client.read_line(&mut line).unwrap();
+            serde_json::from_str::<serde_json::Value>(&line).unwrap()
+        };
+        assert!(reply()["error"].is_string());
+        assert!(reply()["system"]["cores"].as_u64().unwrap() > 0);
+    }
+    client.get_ref().shutdown(Shutdown::Write).unwrap();
+    worker.join().unwrap();
 }
 
 #[test]

@@ -27,7 +27,16 @@ raster top --device linux:devbox --sort cpu --delta 5
 raster run --json -- cargo test
 ```
 
-Give coding agents the [Raster skill](skills/raster/SKILL.md) or the [CLI guide](CLI.md). The guide is also available with `raster --help`. Commands exit unless you pass `--watch`. A [small native client](src/cli/client.c) reads the dashboard without loading the UI frameworks. Other commands run in the main executable.
+Give coding agents the [Raster skill](skills/raster/SKILL.md) or the [CLI guide](CLI.md). The guide is also available with `raster --help`. A [small native client](src/cli/client.c) reads the dashboard without loading the UI frameworks. Other commands run in the main executable.
+
+For repeated questions, keep `raster query` open while the desktop app is running. Send one JSON argument array per line and check each reply for `error`. The connection stays open until you close stdin. This example asks twice and exits.
+
+```sh
+printf '%s\n' '["status","--fields","cores,memory_total_bytes"]' \
+  '["top","--fields","name,memory_bytes","--limit","3"]' | raster query
+```
+
+Each request checks the current dashboard or recorded history. A missing reading returns an error without starting SSH. Use an ordinary command when you need live sampling.
 
 Use `--fields` for small JSON responses. The two memory examples above need only one reading and skip collecting per-process network traffic. CPU and I/O rates still use two readings. Use `--json` alone for the full report.
 
