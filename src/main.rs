@@ -1141,13 +1141,13 @@ impl Raster {
     fn scrub(&mut self, drag: &ChartDrag, window: &mut Window, cx: &mut Context<Self>) {
         let bounds = drag.bounds.get();
         let x = (window.mouse_position().x - bounds.left()) / bounds.size.width;
-        let slots = self.history.slots();
         if self.show_hardware {
-            if let Some(index) = hardware::sample_at(&slots, x) {
+            if let Some(index) = hardware::sample_at(&self.history.hardware_slots(), x) {
                 self.inspect(drag.metric, index, cx);
             }
             return;
         }
+        let slots = self.history.slots();
         let slot =
             unsafe { graphics::raster_plot_slot(drag.metric as u32 - 1, x.clamp(0., 1.).into()) };
         if let Some(index) = slots.iter().skip(slot).flatten().next() {

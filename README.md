@@ -139,9 +139,13 @@ The charts keep 60 detailed readings per device. The CLI keeps five minutes of a
 
 On **This Mac**, switch between **Processes** and **Hardware** with **⌘I**. Both tabs follow the same recording. Click or drag a chart, or use **←** and **→** to step through samples. Switch tabs to check the apps at that exact time. Click **Live** or press **⌘P** to catch up.
 
-Each heatmap row is one logical CPU core in macOS order. Brighter cells mean more time busy. The percentages at the right follow the selected sample. The charts below show average CPU and GPU sensor temperatures, macOS thermal state and each fan’s actual RPM. The thermal state is reported by macOS and does not establish whether the chip is throttling.
+The heatmap and sensor charts share a time axis, with the newest reading on the right. Each heatmap row represents one logical CPU core in macOS order. Brighter cells mean more time busy. The percentages at the right follow the selected sample.
 
-The detail rows include GPU renderer and tiler activity, shared GPU memory, wired and compressed memory, and battery power and cycle count. Raster omits readings it cannot get. Some sensors use undocumented macOS interfaces and availability varies by Mac. Breaks in a recording stay blank.
+The charts below show average CPU and GPU sensor temperatures, macOS thermal state and each fan’s actual RPM. The thermal state alone cannot tell you whether the chip is throttling.
+
+The GPU section shows renderer and tiler activity and shared memory. Memory shows how much RAM is in use, wired or compressed. Battery shows charge, power source and cycle count.
+
+Raster omits readings it cannot get. Some sensors use undocumented macOS interfaces and availability varies by Mac. Breaks in a recording stay blank.
 
 ## Connect a device
 
