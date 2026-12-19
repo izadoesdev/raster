@@ -468,10 +468,10 @@ static void signalProcesses(NSArray<RasterTarget *> *targets, int signal) {
     }
 }
 
-static void controlProcesses(NSArray<RasterTarget *> *targets, NSArray<NSString *> *skipped, int signal) {
+static void controlProcesses(NSArray<RasterTarget *> *targets, NSArray<NSString *> *skipped, int signal, BOOL keyboard) {
     BOOL bulk = targets.count + skipped.count > 1;
     BOOL suspend = signal == SIGSTOP;
-    if (signal == SIGCONT || (suspend && !bulk)) {
+    if (signal == SIGCONT || (suspend && !bulk && !keyboard)) {
         signalProcesses(targets, signal);
         return;
     }
@@ -490,7 +490,7 @@ static void controlProcesses(NSArray<RasterTarget *> *targets, NSArray<NSString 
         if (bulk) [rows addObject:p->title];
         stopped |= p->stopped;
     }
-    NSString *message = suspend ? @"These processes will pause until resumed. Apps that depend on them may stop responding."
+    NSString *message = suspend ? @"Execution will pause until you resume it. Other apps may stop responding."
         : force ? @"This stops execution immediately. Unsaved changes will be lost."
         : stopped ? @"Raster will resume suspended processes to handle the exit request. Unsaved changes may be lost."
                   : @"This requests a clean exit. Unsaved changes may be lost.";
@@ -507,17 +507,135 @@ static void controlProcesses(NSArray<RasterTarget *> *targets, NSArray<NSString 
     }];
 }
 
+enum { Toggle = 100, Activate, Reveal, CopyName, CopyPath, CopyPID, CopyMainPID };
+
+// A shortcut always applies to the selection, never just the main process in a group.
+static const struct {
+    int tag;
+    unichar key;
+    NSEventModifierFlags extra;
+    NSString *title;
+} processKeys[] = {
+    { CopyPID, 'c', 0, @"Copy PIDs" },
+    { CopyName, 'c', NSEventModifierFlagShift, @"Copy names" },
+    { CopyPath, 'c', NSEventModifierFlagOption, @"Copy path" },
+    { Reveal, 'r', 0, @"Show in Finder" },
+    { -SIGSTOP, 's', 0, @"Suspend…" },
+    { -SIGCONT, 's', NSEventModifierFlagShift, @"Resume" },
+    { -SIGTERM, 't', 0, @"Terminate…" },
+    { -SIGKILL, '\b', 0, @"Kill…" },
+};
+
+static const size_t processKeyCount = sizeof processKeys / sizeof *processKeys;
+
+void raster_shortcuts(void) {
+    static NSPanel *panel;
+    if (panel.visible) { [panel orderOut:nil]; return; }
+    if (dashboard().attachedSheet) return;
+    if (!panel) {
+        NSGridView *grid = [NSGridView gridViewWithNumberOfColumns:2 rows:0];
+        grid.columnSpacing = 32;
+        grid.rowSpacing = 5;
+        grid.xPlacement = NSGridCellPlacementLeading;
+        [grid columnAtIndex:1].xPlacement = NSGridCellPlacementTrailing;
+        void (^row)(NSString *, NSString *) = ^(NSString *title, NSString *keys) {
+            NSTextField *label = [NSTextField labelWithString:title];
+            NSTextField *binding = [NSTextField labelWithString:keys];
+            binding.font = [NSFont systemFontOfSize:13 weight:NSFontWeightMedium];
+            if (!keys.length) {
+                label.font = [NSFont systemFontOfSize:12 weight:NSFontWeightSemibold];
+                label.textColor = NSColor.secondaryLabelColor;
+            }
+            [grid addRowWithViews:@[label, binding]];
+        };
+        row(@"Process list", @"");
+        row(@"Search by name or PID", @"⌘F  or  /");
+        row(@"Next / previous filter", @"Tab  /  ⇧Tab");
+        row(@"Sort by name", @"⌘0");
+        row(@"Sort by CPU, memory, disk, network", @"⌘1 – ⌘4");
+        row(@"Select first result / open actions", @"Return");
+        row(@"Select first / last row", @"⌘↑  /  ⌘↓");
+        row(@"Extend selection", @"⇧↑  /  ⇧↓");
+        row(@"Select all results", @"⌘A");
+        row(@"Collapse / expand a group", @"←  /  →");
+        row(@"Clear selection", @"Esc");
+        row(@"Selected processes", @"");
+        [grid rowAtIndex:grid.numberOfRows - 1].topPadding = 9;
+        for (size_t i = 0; i < processKeyCount; i++) {
+            NSEventModifierFlags flags = processKeys[i].extra;
+            NSString *prefix = flags == NSEventModifierFlagShift ? @"⇧⌘" : flags == NSEventModifierFlagOption ? @"⌥⌘" : @"⌘";
+            NSString *key = processKeys[i].key == '\b' ? @"⌫"
+                : [NSString stringWithCharacters:&processKeys[i].key length:1].uppercaseString;
+            row(processKeys[i].title, [prefix stringByAppendingString:key]);
+        }
+        row(@"Monitoring", @"");
+        [grid rowAtIndex:grid.numberOfRows - 1].topPadding = 9;
+        row(@"Pause or return to live", @"Space  /  ⌘P");
+        row(@"Browse history without a selection", @"←  /  →");
+        row(@"Switch / add device", @"⌘D  /  ⇧⌘D");
+        row(@"Toggle remote terminal", @"⌘J");
+        NSSize size = grid.fittingSize;
+        panel = [[NSPanel alloc] initWithContentRect:NSMakeRect(0, 0, size.width + 40, size.height + 32)
+            styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskUtilityWindow
+            backing:NSBackingStoreBuffered defer:NO];
+        panel.title = @"Keyboard Shortcuts";
+        panel.releasedWhenClosed = NO;
+        panel.floatingPanel = YES;
+        panel.appearance = [NSAppearance appearanceNamed:NSAppearanceNameDarkAqua];
+        grid.frame = NSMakeRect(20, 16, size.width, size.height);
+        [panel.contentView addSubview:grid];
+        [panel center];
+    }
+    [panel makeKeyAndOrderFront:nil];
+}
+
+int raster_process_shortcut(uint8_t key, bool shift, bool option) {
+    NSEventModifierFlags extra = (shift ? NSEventModifierFlagShift : 0) | (option ? NSEventModifierFlagOption : 0);
+    for (size_t i = 0; i < processKeyCount; i++)
+        if (processKeys[i].key == key && processKeys[i].extra == extra) return processKeys[i].tag;
+    return 0;
+}
+
+static void processInfo(NSInteger tag, NSString *label, NSString *file, const MenuProcess *members,
+                        size_t count, BOOL selection) {
+    NSString *copy = nil;
+    if (tag == Reveal || tag == CopyPath) {
+        if (!file.isAbsolutePath) { NSBeep(); return; }
+        if (tag == Reveal) {
+            if ([NSFileManager.defaultManager fileExistsAtPath:file])
+                [NSWorkspace.sharedWorkspace activateFileViewerSelectingURLs:@[[NSURL fileURLWithPath:file]]];
+            else [processAlert(@"File unavailable", file, nil) beginSheetModalForWindow:dashboard() completionHandler:nil];
+            return;
+        }
+        copy = file;
+    } else if (tag == CopyName && !selection) {
+        copy = label;
+    } else {
+        BOOL names = tag == CopyName;
+        NSMutableArray *values = [NSMutableArray arrayWithCapacity:count];
+        for (size_t i = 0; i < count; i++)
+            [values addObject:names ? @(members[i].name) : @(members[i].pid).stringValue];
+        copy = [values componentsJoinedByString:names ? @"\n" : @" "];
+    }
+    [NSPasteboard.generalPasteboard clearContents];
+    [NSPasteboard.generalPasteboard setString:copy forType:NSPasteboardTypeString];
+}
+
 bool raster_process_action(const char *name, const char *path, const MenuProcess *members,
-                           size_t count, bool expanded, bool selection, bool live, bool confirmKill, double x, double y) {
+                           size_t count, bool expanded, bool selection, bool live, int shortcut, double x, double y) {
     @autoreleasepool {
-        if (!count || (confirmKill && dashboard().attachedSheet)) return false;
+        if (!count || dashboard().attachedSheet) return false;
         NSString *label = [NSString stringWithUTF8String:name];
         NSString *file = path ? [NSString stringWithUTF8String:path] : nil;
+        if (shortcut > 0) {
+            processInfo(shortcut, label, file, members, count, selection);
+            return false;
+        }
         BOOL group = !selection && count > 1;
         const MenuProcess *target = group || selection ? NULL : members;
         NSRunningApplication *app = nil;
         // Only offer main-process actions when the bundle has a single identifiable owner.
-        if (!confirmKill && !selection && live && [file hasSuffix:@".app"]) {
+        if (!shortcut && !selection && live && [file hasSuffix:@".app"]) {
             for (size_t i = 0; i < count; i++) {
                 NSRunningApplication *candidate = [NSRunningApplication runningApplicationWithProcessIdentifier:members[i].pid];
                 if (![candidate.bundleURL.path isEqualToString:file]) continue;
@@ -534,7 +652,7 @@ bool raster_process_action(const char *name, const char *path, const MenuProcess
         NSMutableArray<NSString *> *skipped = [NSMutableArray array];
         NSString *unavailable = !path ? @"Remote process · Read only" : !live ? @"Controls require a live reading"
             : !proc_signal_with_audittoken ? @"Controls unavailable on this macOS" : nil;
-        if (confirmKill && unavailable) return false;
+        if (shortcut && unavailable) { NSBeep(); return false; }
         NSString *mainError = nil;
         NSUInteger stopped = 0;
         if (!unavailable) {
@@ -554,15 +672,19 @@ bool raster_process_action(const char *name, const char *path, const MenuProcess
                 [targets addObject:p];
                 if (p->stopped) stopped++;
             }
-            if (confirmKill) {
-                if (targets.count) controlProcesses(targets, skipped, SIGKILL);
-                else [processAlert(@"No processes to kill", @"The selected processes are protected or have exited.", skipped)
-                    beginSheetModalForWindow:dashboard() completionHandler:nil];
+            if (shortcut) {
+                if (!targets.count) {
+                    [processAlert(@"No available processes", @"The selection is protected or has exited.", skipped)
+                        beginSheetModalForWindow:dashboard() completionHandler:nil];
+                } else if ((shortcut == -SIGCONT && !stopped) || (shortcut == -SIGSTOP && stopped == targets.count)) {
+                    NSBeep();
+                } else {
+                    controlProcesses(targets, skipped, -shortcut, YES);
+                }
                 return false;
             }
         }
 
-        enum { Toggle = 100, Activate, Reveal, CopyName, CopyPath, CopyPID };
         NS_VALID_UNTIL_END_OF_SCOPE RasterMenuChoice *choice = [RasterMenuChoice new];
         NSMenu *menu = [[NSMenu alloc] initWithTitle:label];
         menu.autoenablesItems = NO;
@@ -571,7 +693,13 @@ bool raster_process_action(const char *name, const char *path, const MenuProcess
             row.target = choice;
             row.tag = tag;
             row.enabled = tag != 0;
-            if (tag == -SIGKILL || (tag == SIGKILL && !group)) row.keyEquivalent = @"\b";
+            NSInteger command = !group && tag > 0 && tag < Toggle ? -tag : tag;
+            for (size_t i = 0; i < processKeyCount; i++) {
+                if (processKeys[i].tag != command) continue;
+                row.keyEquivalent = [NSString stringWithCharacters:&processKeys[i].key length:1];
+                row.keyEquivalentModifierMask = NSEventModifierFlagCommand | processKeys[i].extra;
+                break;
+            }
             if (symbol) row.image = [NSImage imageWithSystemSymbolName:symbol accessibilityDescription:nil];
         };
         void (^header)(NSString *) = ^(NSString *text) {
@@ -585,7 +713,8 @@ bool raster_process_action(const char *name, const char *path, const MenuProcess
         if (file.isAbsolutePath) item(@"Show in Finder", @"folder", Reveal);
         if (menu.numberOfItems > 1) [menu addItem:NSMenuItem.separatorItem];
         item(selection ? @"Copy Names" : @"Copy Name", @"doc.on.doc", CopyName);
-        item(target ? @"Copy PID" : @"Copy PIDs", @"number", CopyPID);
+        item(count == 1 ? @"Copy PID" : @"Copy PIDs", @"number", CopyPID);
+        if (group && target) item(@"Copy Main PID", @"number", CopyMainPID);
         if (file.isAbsolutePath) item(@"Copy Path", @"link", CopyPath);
         [menu addItem:NSMenuItem.separatorItem];
 
@@ -616,37 +745,21 @@ bool raster_process_action(const char *name, const char *path, const MenuProcess
         }
         NSView *view = dashboard().contentView;
         [menu popUpMenuPositioningItem:nil atLocation:NSMakePoint(x, view.isFlipped ? y : NSHeight(view.bounds)-y) inView:view];
-        NSString *copy = nil;
         switch (choice.tag) {
             case Toggle: return true;
             case Activate: [app activateWithOptions:0]; break;
-            case Reveal:
-                if ([NSFileManager.defaultManager fileExistsAtPath:file])
-                    [NSWorkspace.sharedWorkspace activateFileViewerSelectingURLs:@[[NSURL fileURLWithPath:file]]];
-                else [processAlert(@"File unavailable", file, nil) beginSheetModalForWindow:dashboard() completionHandler:nil];
+            case CopyMainPID:
+                if (target) processInfo(CopyPID, label, file, target, 1, NO);
                 break;
-            case CopyPath: copy = file; break;
-            case CopyName: case CopyPID:
-                if (choice.tag == CopyName && !selection) copy = label;
-                else if (target) copy = @(target->pid).stringValue;
-                else {
-                    BOOL names = choice.tag == CopyName;
-                    NSMutableArray *values = [NSMutableArray arrayWithCapacity:count];
-                    for (size_t i = 0; i < count; i++)
-                        [values addObject:names ? @(members[i].name) : @(members[i].pid).stringValue];
-                    copy = [values componentsJoinedByString:names ? @"\n" : @" "];
-                }
+            case Reveal: case CopyPath: case CopyName: case CopyPID:
+                processInfo(choice.tag, label, file, members, count, selection);
                 break;
             case SIGSTOP: case SIGCONT: case SIGTERM: case SIGKILL:
-                if (main) controlProcesses(@[main], nil, (int)choice.tag);
+                if (main) controlProcesses(@[main], nil, (int)choice.tag, NO);
                 break;
             case -SIGSTOP: case -SIGCONT: case -SIGTERM: case -SIGKILL:
-                if (targets.count) controlProcesses(targets, skipped, -(int)choice.tag);
+                if (targets.count) controlProcesses(targets, skipped, -(int)choice.tag, NO);
                 break;
-        }
-        if (copy) {
-            [NSPasteboard.generalPasteboard clearContents];
-            [NSPasteboard.generalPasteboard setString:copy forType:NSPasteboardTypeString];
         }
         return false;
     }
@@ -1025,7 +1138,7 @@ void raster_readout(const char *value, double x, double y, double width, double 
         view.accessibilityElement = YES;
         view.accessibilityRole = NSAccessibilityGroupRole;
         view.accessibilityLabel = @"System usage";
-        view.accessibilityHelp = @"Command D switches devices. Command Shift D adds a device. Command J toggles the remote terminal. Command F searches. Tab changes the filter. Command 1 through 4 sorts available columns. Left and right browse history. Up and down select rows, then right expands and left collapses. Command click toggles a row. Shift selects a range. Command A selects all results. Shift F10 opens process actions. Command Delete asks to kill the selection. Space pauses or returns to live.";
+        view.accessibilityHelp = @"Command D switches devices. Command Shift D adds a device. Command J toggles the remote terminal. Command slash shows keyboard shortcuts. Command F searches. Tab and Shift Tab change the filter. Command 0 through 4 sorts available columns. Left and right browse history. Up and down select rows, then right expands and left collapses. Command click toggles a row. Shift selects a range. Command A selects all results. Return selects the first result or opens process actions. Command C copies selected process IDs. Command Delete asks to kill the selection. Space pauses or returns to live.";
     }
     if (!value) {
         if (items.count > next) [items removeObjectsInRange:NSMakeRange(next, items.count - next)];

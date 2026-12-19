@@ -94,13 +94,24 @@ Only redirected traces write readings to disk. They can include private names an
 
 ## Control a process
 
-Right-click a row, Control-click it, or select it with the arrow keys and press **Shift-F10**. You can also copy a PID or path, show the file in Finder, or bring an app to the front.
+Press **⌘/** for the shortcut guide. Search with **⌘F**, press **Return** to select the first result, then press **Return** again for actions. You can also right-click, Control-click or press **Shift-F10** on a selected row.
 
 - **One group** — Right-click a group such as `node` and choose **Kill All…**. When Raster identifies an app’s main process, it lists controls for that process separately. Expand the group to choose individual helpers.
 - **Several rows** — Command-click to add or remove processes and groups. Shift-click or use Shift with the up and down arrows to extend a range. Right-click a selected row or click **Actions** in the footer. Escape clears the selection.
-- **Search results** — Search for a name or PID, then click **Select all** or press Return and Command-A. While typing, Command-A selects the search text. If only a helper matches, its siblings stay out of the selection.
+- **Search results** — Search by name, a single PID or a space-separated list of PIDs. Numbers alone match exact PIDs. Click **Select all** or press Return and Command-A. While typing, Command-A selects the search text. If only a helper matches, its siblings stay out of the selection.
 
-Press **⌘Delete** to review and kill the selected processes or group. While editing a search, **⌘Delete** clears the query.
+| With rows selected | Shortcut |
+| --- | --- |
+| Copy PIDs, separated by spaces | ⌘C |
+| Copy names | ⇧⌘C |
+| Copy path or show in Finder for one local app or process | ⌥⌘C or ⌘R |
+| Suspend or resume | ⌘S or ⇧⌘S |
+| Request a clean exit | ⌘T |
+| Kill immediately after confirmation | ⌘Delete |
+
+Use **⌘↑** or **⌘↓** to jump to the first or last row. Hold Shift to extend a selection. **←** and **→** collapse and expand groups without changing which processes are selected. **Tab** and **Shift-Tab** cycle filters. **⌘0** sorts by name and **⌘1–4** sort by CPU, memory, disk and network.
+
+While editing the search, **⌘C** copies selected text and **⌘Delete** clears the query. Shortcuts for process actions leave the remote terminal alone.
 
 **Suspend** pauses execution without freeing memory. A pause icon marks suspended processes and their groups. Choose **Resume** to continue. **Terminate** requests an exit and **Kill** stops execution immediately. Both ask for confirmation because unsaved work can be lost. Check the names and PIDs before confirming a batch.
 

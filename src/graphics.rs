@@ -18,10 +18,12 @@ unsafe extern "C" {
         expanded: bool,
         selection: bool,
         live: bool,
-        confirm_kill: bool,
+        shortcut: i32,
         x: f64,
         y: f64,
     ) -> bool;
+    fn raster_process_shortcut(key: u8, shift: bool, option: bool) -> i32;
+    pub fn raster_shortcuts();
     fn raster_terminal_frame(x: f64, y: f64, width: f64, height: f64);
     fn raster_status(device: *const libc::c_char, summary: *const libc::c_char);
     pub fn raster_reduce_motion() -> bool;
@@ -76,7 +78,23 @@ pub fn terminal() -> impl IntoElement {
 
 pub enum ProcessAction {
     Menu(Point<Pixels>),
-    ConfirmKill,
+    Shortcut(i32),
+}
+
+impl ProcessAction {
+    pub fn shortcut(key: &Keystroke) -> Option<Self> {
+        let m = key.modifiers;
+        if !m.platform || m.control || m.function {
+            return None;
+        }
+        let key = match key.key.as_str() {
+            "backspace" | "delete" => 8,
+            s if s.len() == 1 => s.as_bytes()[0],
+            _ => return None,
+        };
+        let tag = unsafe { raster_process_shortcut(key, m.shift, m.alt) };
+        (tag != 0).then_some(Self::Shortcut(tag))
+    }
 }
 
 pub fn process_action(
@@ -88,9 +106,9 @@ pub fn process_action(
     live: bool,
     action: ProcessAction,
 ) -> bool {
-    let (position, confirm_kill) = match action {
-        ProcessAction::Menu(position) => (position, false),
-        ProcessAction::ConfirmKill => (Point::default(), true),
+    let (position, shortcut) = match action {
+        ProcessAction::Menu(position) => (position, 0),
+        ProcessAction::Shortcut(tag) => (Point::default(), tag),
     };
     let Some(first) = processes.first() else {
         return false;
@@ -134,7 +152,7 @@ pub fn process_action(
             expanded,
             selection,
             live,
-            confirm_kill,
+            shortcut,
             position.x.into(),
             position.y.into(),
         )

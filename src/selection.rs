@@ -3,27 +3,37 @@ use std::{collections::HashSet, sync::Arc};
 
 pub type Row = (usize, Option<usize>);
 
-pub struct Search {
-    text: String,
-    pid: Option<i32>,
+pub enum Search {
+    Name(String),
+    Pids(HashSet<i32>),
 }
 
 impl Search {
     pub fn new(query: &str) -> Self {
-        let text = query.trim().to_lowercase();
-        let pid = text
-            .parse::<i32>()
-            .ok()
-            .filter(|pid| pid.to_string() == text);
-        Self { text, pid }
+        let q = query.trim();
+        // A PID must never select a similarly named app or its other helpers.
+        if !q.is_empty()
+            && q.bytes()
+                .all(|b| b.is_ascii_digit() || b.is_ascii_whitespace())
+        {
+            let pids = q
+                .split_whitespace()
+                .map(str::parse)
+                .collect::<Result<_, _>>();
+            return Self::Pids(pids.unwrap_or_default());
+        }
+        Self::Name(q.to_lowercase())
     }
 
     pub fn group(&self, group: &Group) -> bool {
-        self.text.is_empty() || group.name().to_lowercase().contains(&self.text)
+        matches!(self, Self::Name(q) if q.is_empty() || group.name().to_lowercase().contains(q))
     }
 
     pub fn matches(&self, p: &Process) -> bool {
-        self.pid == Some(p.pid) || p.name().to_lowercase().contains(&self.text)
+        match self {
+            Self::Pids(pids) => pids.contains(&p.pid),
+            Self::Name(q) => p.name().to_lowercase().contains(q),
+        }
     }
 
     // A search for a helper shows its parent for context, not its unrelated siblings.

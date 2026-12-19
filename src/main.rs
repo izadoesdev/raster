@@ -181,6 +181,16 @@ enum Filter {
     Background,
 }
 
+impl Filter {
+    fn cycle(self, reverse: bool) -> Self {
+        match (self, reverse) {
+            (Self::All, false) | (Self::Background, true) => Self::Apps,
+            (Self::Apps, false) | (Self::All, true) => Self::Background,
+            (Self::Background, false) | (Self::Apps, true) => Self::All,
+        }
+    }
+}
+
 impl stats::Group {
     fn partial(&self, metric: Column) -> bool {
         metric != Column::Memory
@@ -898,9 +908,13 @@ impl Raster {
         }
     }
 
+    fn selected_index(&self) -> Option<usize> {
+        self.selection.index(self.history.current()?, &self.rows)
+    }
+
     fn selection_action(&mut self, action: ProcessAction, cx: &mut Context<Self>) {
         if let Some(report) = self.history.frames.get(self.history.index())
-            && let Some(index) = self.selection.index(report, &self.rows)
+            && let Some(index) = self.selected_index()
         {
             self.row_action(report.clone(), index, action, cx);
         }
@@ -966,44 +980,42 @@ impl Raster {
             return;
         }
         let current = self.selection.index(r, &self.rows);
-        let mut index = match (key, current) {
+        let index = match (key, current) {
+            ("end", _) => self.rows.len() - 1,
+            ("home", _) => 0,
             ("down", Some(i)) => (i + 1).min(self.rows.len() - 1),
             ("up", Some(i)) => i.saturating_sub(1),
+            ("left" | "right", Some(i)) => {
+                let (group, child) = self.rows[i];
+                let g = &r.groups[group];
+                let open = child.is_some() || expanded(&self.rows, i);
+                // Opening a disclosure never adds siblings or drops other selected rows.
+                if g.members.len() > 1 && open == (key == "left") {
+                    self.toggle_group(g.key.clone(), open, cx);
+                    if let Some(index) = self.selected_index() {
+                        self.scroll.scroll_to_item(index, ScrollStrategy::Top);
+                    }
+                }
+                return;
+            }
             _ => current.unwrap_or(0),
         };
-        let (i, j) = self.rows[index];
-        let g = &r.groups[i];
-        let parent = key == "left" && j.is_some();
-        if parent {
-            index = self.rows[..index]
-                .iter()
-                .rposition(|row| row.1.is_none())
-                .unwrap_or(0);
-        }
-        self.selection.select(
-            r,
-            &self.rows,
-            &self.search,
+        self.select_row(
             index,
             Modifiers {
                 shift,
                 ..Modifiers::default()
             },
+            cx,
         );
-        self.searching = false;
-        if !parent && matches!(key, "left" | "right") && g.members.len() > 1 {
-            self.expanded.insert(g.key.clone(), key == "right");
-            self.rebuild(false);
-        }
         self.scroll.scroll_to_item(
             index,
-            if key == "down" {
+            if matches!(key, "down" | "end") {
                 ScrollStrategy::Bottom
             } else {
                 ScrollStrategy::Top
             },
         );
-        cx.notify();
     }
 
     fn order(&mut self, column: Column, cx: &mut Context<Self>) {
@@ -1018,7 +1030,11 @@ impl Raster {
         self.sort = column;
         self.searching = false;
         self.rebuild(false);
-        self.scroll.scroll_to_item_strict(0, ScrollStrategy::Top);
+        if let Some(index) = self.selected_index() {
+            self.scroll.scroll_to_item(index, ScrollStrategy::Center);
+        } else {
+            self.scroll.scroll_to_item_strict(0, ScrollStrategy::Top);
+        }
         cx.notify();
     }
 
@@ -1092,13 +1108,18 @@ impl Raster {
         let k = &e.keystroke;
         let replace = self.searching && self.select_all;
         if k.modifiers.platform {
-            match k.key.as_str() {
-                "backspace" | "delete" if !self.searching && self.selection.len() > 0 => {
-                    if !e.is_held && k.modifiers == Modifiers::command() {
-                        self.selection_action(ProcessAction::ConfirmKill, cx);
-                    }
-                    return;
+            if !self.searching
+                && self.selection.len() > 0
+                && let Some(action) = ProcessAction::shortcut(k)
+            {
+                if !e.is_held {
+                    self.selection_action(action, cx);
                 }
+                return;
+            }
+            match k.key.as_str() {
+                "up" if !self.searching => return self.navigate("home", k.modifiers.shift, cx),
+                "down" if !self.searching => return self.navigate("end", k.modifiers.shift, cx),
                 "a" if self.searching => {
                     self.select_all = true;
                     cx.notify();
@@ -1122,7 +1143,8 @@ impl Raster {
                             .push_str(s.lines().next().unwrap_or_default().trim());
                     }
                 }
-                "backspace" => self.query.clear(),
+                "backspace" if k.modifiers == Modifiers::command() => self.query.clear(),
+                "0" => return self.order(Column::Name, cx),
                 "1" | "2" | "3" | "4" => {
                     return self.order(METRICS[k.key.as_bytes()[0] as usize - b'1' as usize], cx);
                 }
@@ -1142,14 +1164,26 @@ impl Raster {
                     self.query.clear();
                     self.searching = false;
                 }
-                "f10" if k.modifiers.shift && !self.searching => {
+                "enter" if self.searching || self.selection.len() == 0 => {
+                    if !e.is_held && !self.rows.is_empty() {
+                        self.select_all = false;
+                        self.navigate("home", false, cx);
+                    }
+                    return;
+                }
+                "enter" | "f10" if !self.searching && (k.key == "enter" || k.modifiers.shift) => {
+                    if e.is_held {
+                        return;
+                    }
                     let size = window.viewport_size();
                     return self.selection_action(
                         ProcessAction::Menu(point(size.width / 2., size.height / 2.)),
                         cx,
                     );
                 }
-                "enter" => self.searching = false,
+                "home" | "end" if !self.searching => {
+                    return self.navigate(&k.key, k.modifiers.shift, cx);
+                }
                 "up" | "down" => return self.navigate(&k.key, k.modifiers.shift, cx),
                 "left" | "right" if !self.searching && self.selection.len() == 0 => {
                     let i = self.history.index();
@@ -1176,11 +1210,7 @@ impl Raster {
                 "/" if !self.searching => self.searching = true,
                 "space" if !self.searching => return self.pause(cx),
                 "tab" => {
-                    self.filter = match self.filter {
-                        Filter::All => Filter::Apps,
-                        Filter::Apps => Filter::Background,
-                        Filter::Background => Filter::All,
-                    };
+                    self.filter = self.filter.cycle(k.modifiers.shift);
                 }
                 _ => {
                     let Some(s) = &k.key_char else { return };
@@ -2021,13 +2051,14 @@ impl Raster {
             .text_size(px(11.5))
             .when_some(self.history.current(), |d, r| {
                 let m = r.machine;
+                let actions = !self.terminal && !self.searching && self.selection.len() > 0;
                 let status = if self.terminal {
                     if self.device.as_ref().is_some_and(remote::Device::tmux) {
                         "tmux  ·  raster".into()
                     } else {
                         "SSH shell".into()
                     }
-                } else if self.selection.len() > 1 {
+                } else if actions {
                     format!("{} selected", self.selection.len())
                 } else if !r.network_ok && self.device.is_none() {
                     "App network unavailable".into()
@@ -2056,7 +2087,6 @@ impl Raster {
                 if m.battery >= 0 {
                     write!(summary, ", Battery {}%", m.battery).unwrap();
                 }
-                let actions = !self.terminal && self.selection.len() > 1;
                 let select_all =
                     !self.terminal && !self.query.trim().is_empty() && self.rows.len() > 1;
                 let status = line()
@@ -2067,7 +2097,11 @@ impl Raster {
                         d.cursor_pointer()
                             .text_color(rgb(BLUE))
                             .hover(|d| d.text_color(rgb(TEXT)))
-                            .child(if actions { "Actions ▾" } else { "Select all" })
+                            .child(if actions {
+                                "Actions  ↩"
+                            } else {
+                                "Select all"
+                            })
                             .on_click(cx.listener(move |v, e: &ClickEvent, _, cx| {
                                 if actions {
                                     v.selection_action(ProcessAction::Menu(e.position()), cx);
@@ -2108,6 +2142,7 @@ actions!(
     [
         Quit,
         CheckUpdates,
+        Shortcuts,
         Close,
         Hide,
         Minimize,
@@ -2261,9 +2296,11 @@ fn main() {
     cli::dispatch();
     Application::new().run(|cx: &mut App| {
         updates::init(cx);
+        cx.on_action(|_: &Shortcuts, _| unsafe { graphics::raster_shortcuts() });
         cx.on_action(|_: &Quit, cx| cx.quit());
         cx.on_action(|_: &Hide, cx| cx.hide());
         cx.bind_keys([
+            KeyBinding::new("cmd-/", Shortcuts, None),
             KeyBinding::new("cmd-q", Quit, None),
             KeyBinding::new("cmd-w", Close, None),
             KeyBinding::new("cmd-m", Minimize, None),
@@ -2278,6 +2315,7 @@ fn main() {
             Menu {
                 name: "Raster".into(),
                 items: vec![
+                    MenuItem::action("Keyboard Shortcuts", Shortcuts),
                     MenuItem::action("Check for Updates…", CheckUpdates),
                     MenuItem::separator(),
                     MenuItem::action("Hide Raster", Hide),
@@ -2346,6 +2384,48 @@ mod tests {
         Sample::remote(frame.to_string().as_bytes()).unwrap()
     }
 
+    #[test]
+    fn process_shortcuts_require_exact_modifiers_and_preserve_signal_intent() {
+        use super::ProcessAction;
+        use gpui::Keystroke;
+        let action = |keys| match ProcessAction::shortcut(&Keystroke::parse(keys).unwrap()) {
+            Some(ProcessAction::Shortcut(tag)) => Some(tag),
+            _ => None,
+        };
+        for (keys, signal) in [
+            ("cmd-s", libc::SIGSTOP),
+            ("cmd-shift-s", libc::SIGCONT),
+            ("cmd-t", libc::SIGTERM),
+            ("cmd-delete", libc::SIGKILL),
+            ("cmd-backspace", libc::SIGKILL),
+        ] {
+            assert_eq!(action(keys), Some(-signal), "{keys}");
+        }
+        for keys in [
+            "s",
+            "backspace",
+            "cmd-ctrl-s",
+            "cmd-alt-s",
+            "cmd-shift-delete",
+            "cmd-shift-t",
+            "cmd-shift-alt-c",
+        ] {
+            assert_eq!(action(keys), None, "{keys}");
+        }
+        let copies = ["cmd-c", "cmd-shift-c", "cmd-alt-c"].map(|keys| action(keys).unwrap());
+        assert!(copies.iter().all(|&tag| tag > 0));
+        assert_eq!(std::collections::HashSet::from(copies).len(), 3);
+    }
+
+    #[test]
+    fn reverse_tab_undoes_each_filter_change() {
+        use super::Filter;
+        for filter in [Filter::All, Filter::Apps, Filter::Background] {
+            assert!(filter.cycle(true) != filter);
+            assert!(filter.cycle(true).cycle(false) == filter);
+        }
+    }
+
     fn grouped_processes() -> Report {
         let sample = serde_json::json!({
             "uptime": 100, "cores": 2, "ram": 16384, "used": 8000, "cpu": [100,100],
@@ -2393,6 +2473,52 @@ mod tests {
         selection.refresh(&report, &reordered, &search);
         assert_eq!(selection.len(), 1);
         assert_eq!(selection.targets(&report)[0].pid, 3);
+    }
+
+    #[test]
+    fn collapsing_and_reopening_a_partial_group_keeps_the_selected_helpers() {
+        use super::{Search, Selection};
+        use gpui::Modifiers;
+        let report = grouped_processes();
+        let search = Search::new("");
+        let open = [(0, None), (0, Some(0)), (0, Some(1)), (1, None)];
+        let mut selection = Selection::default();
+        selection.select(&report, &open, &search, 3, Modifiers::default());
+        selection.select(&report, &open, &search, 1, Modifiers::command());
+        let ids = |selection: &Selection| {
+            selection
+                .targets(&report)
+                .iter()
+                .map(|p| p.pid)
+                .collect::<Vec<_>>()
+        };
+        let before = ids(&selection);
+        assert_eq!(before.len(), 2);
+        for rows in [&[open[0], open[3]][..], &open[..]] {
+            selection.refresh(&report, rows, &search);
+            assert_eq!(ids(&selection), before);
+            assert!(selection.index(&report, rows).is_some());
+            assert!(!selection.contains(&report, rows[0], &search));
+        }
+    }
+
+    #[test]
+    fn pasted_pids_exclude_names_with_the_same_digits() {
+        use super::{Search, Selection};
+        let mut report = grouped_processes();
+        let group = &mut report.groups[0];
+        group.key = "Editor 1".into();
+        let sibling = group.members.iter_mut().find(|p| p.pid == 2).unwrap();
+        sibling.path = "worker-1".into();
+        assert!(Search::new("worker-1").matches(sibling));
+        let one = Search::new("1");
+        assert!(!one.group(group));
+        assert_eq!(group.members.iter().filter(|p| one.matches(p)).count(), 1);
+        let mut selection = Selection::default();
+        selection.all(&report, &[(0, None), (1, None)], &Search::new("  3 1  3 "));
+        let mut pids: Vec<_> = selection.targets(&report).iter().map(|p| p.pid).collect();
+        pids.sort_unstable();
+        assert_eq!(pids, [1, 3]);
     }
 
     #[test]
