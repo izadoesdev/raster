@@ -14,7 +14,7 @@ raster status
 
 The app is ad hoc signed and has no Apple notarization ticket. If macOS blocks the first launch, see [Apple’s guidance](https://support.apple.com/en-us/102445).
 
-Use **Raster → Check for Updates…** to check manually. Homebrew installations can also check daily and install updates on quit. This is off by default. To upgrade from the terminal, quit Raster and run `brew update && brew upgrade --cask izadoesdev/tap/raster`.
+Use **Raster → Check for Updates…** to check manually. Homebrew installations can also check daily and install updates on quit, configurable in **Raster → Settings…** (**⌘,**). This is off by default. To upgrade from the terminal, quit Raster and run `brew update && brew upgrade --cask izadoesdev/tap/raster`.
 
 ## CLI and coding agents
 
@@ -109,7 +109,7 @@ Press **⌘/** for the shortcut guide. Search with **⌘F**, press **Return** to
 | Request a clean exit | ⌘T |
 | Kill immediately after confirmation | ⌘Delete |
 
-Use **⌘↑** or **⌘↓** to jump to the first or last row. Hold Shift to extend a selection. **←** and **→** collapse and expand groups without changing which processes are selected. **Tab** and **Shift-Tab** cycle filters. **⌘0** sorts by name and **⌘1–5** sort by CPU, memory, disk, network and GPU.
+Use **⌘↑** or **⌘↓** to jump to the first or last row. Hold Shift to extend a selection. **←** and **→** collapse and expand groups without changing which processes are selected. **Tab** and **Shift-Tab** cycle filters. **⌘0** sorts by name and **⌘1–5** sort by CPU, memory, disk, network and GPU (on **This Mac**, **⌘4** and **⌘6** sort by download and upload when separate columns are enabled).
 
 While editing the search, **⌘C** copies selected text and **⌘Delete** clears the query. Shortcuts for process actions leave the remote terminal alone.
 
@@ -131,7 +131,9 @@ raster top --since 1m --fields name,gpu_pct,peak_at --limit 5
 
 The chart shows device utilization. Rows show how much GPU time the driver recorded during each interval. For example, 250 ms in one second is 25%. Work can overlap, so row totals can differ from the chart. Raster reads the driver's undocumented `AppUsage` counters without administrator access. A dash means no reading is available. Short-lived GPU clients can disappear between samples. GPU monitoring is local only.
 
-Raster keeps recording the selected device once a second when you minimize the dashboard (**⌘M**), hide Raster (**⌘H**) or close the window (**⌘W**). Click the menu bar reading to bring it back. **⌘/** restores Keyboard Shortcuts.
+Raster keeps recording the selected device once a second when you minimize the dashboard (**⌘M**), hide Raster (**⌘H**) or close the window (**⌘W**). Click the menu bar reading or the Dock icon to bring it back. **⌘/** restores Keyboard Shortcuts.
+
+The Network card and process list show download (**↓**) and upload (**↑**) rates separately. Open **Raster → Settings…** (**⌘,**) to hide the menu bar reading, split Network into separate Download and Upload columns on **This Mac** or scale the upload graph independently from download.
 
 The charts keep 60 detailed readings per device. The CLI keeps five minutes of app totals in memory. Switching devices leaves a gap on the previous device. Press **⌘P** while live to pause recording. Quitting clears the history.
 

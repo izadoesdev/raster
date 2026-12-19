@@ -461,10 +461,23 @@ bool raster_icon(const char *key, uint8_t *pixels, int side) {
 
 extern bool raster_valid_target(const char *target);
 
-// The status item and device dialog also have windows. Keep drawing into the dashboard.
+// The status item, device dialog and utility panels also have windows. Keep drawing into the dashboard.
 static NSWindow *dashboard(void) {
     static __weak NSWindow *window;
-    if (!window) window = NSApp.mainWindow ?: NSApp.windows.firstObject;
+    if (!window) {
+        if (NSApp.mainWindow && ![NSApp.mainWindow isKindOfClass:NSPanel.class] &&
+            [NSApp.mainWindow.title isEqualToString:@"Raster"]) {
+            window = NSApp.mainWindow;
+        } else {
+            for (NSWindow *candidate in NSApp.windows) {
+                if (![candidate isKindOfClass:NSPanel.class] &&
+                    [candidate.title isEqualToString:@"Raster"]) {
+                    window = candidate;
+                    break;
+                }
+            }
+        }
+    }
     return window;
 }
 
@@ -473,8 +486,41 @@ bool raster_dashboard_hidden(void) {
     return NSApp.hidden || window.miniaturized || (window && !window.visible);
 }
 
-static BOOL managedInstall, updateQueued, checkingUpdate, showUpdateResult;
+static BOOL managedInstall, updateQueued, checkingUpdate, showUpdateResult, updateSheetOpen;
 static NSString *const autoUpdateKey = @"AutomaticallyUpdateRaster";
+static NSString *const menuBarKey = @"ShowMenuBarStatus";
+static NSString *const splitNetworkKey = @"SplitNetworkColumns";
+static NSString *const relativeNetworkKey = @"RelativeNetworkGraph";
+
+static void syncSettingsPanel(void);
+static void (*settingsChangedCallback)(void);
+
+static BOOL defaultBool(NSString *key, BOOL fallback) {
+    id value = [NSUserDefaults.standardUserDefaults objectForKey:key];
+    if ([value isKindOfClass:NSNumber.class]) return [value boolValue];
+    if ([value isKindOfClass:NSString.class]) {
+        NSString *text = [(NSString *)value stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet].lowercaseString;
+        if ([text isEqualToString:@"1"] || [text isEqualToString:@"true"] || [text isEqualToString:@"yes"]) return YES;
+        if ([text isEqualToString:@"0"] || [text isEqualToString:@"false"] || [text isEqualToString:@"no"]) return NO;
+    }
+    return fallback;
+}
+
+static BOOL showMenuBarStatus(void) {
+    return defaultBool(menuBarKey, YES);
+}
+
+bool raster_split_network_columns(void) {
+    return defaultBool(splitNetworkKey, NO);
+}
+
+bool raster_relative_network_graph(void) {
+    return defaultBool(relativeNetworkKey, YES);
+}
+
+void raster_on_settings_change(void (*callback)(void)) {
+    settingsChangedCallback = callback;
+}
 
 bool raster_update_queued(void) {
     return updateQueued;
@@ -526,13 +572,20 @@ static void updateResult(NSString *latest) {
         alert.suppressionButton.title = @"Automatically install updates on quit";
         alert.suppressionButton.state = automatic ? NSControlStateValueOn : NSControlStateValueOff;
     }
-    [alert beginSheetModalForWindow:dashboard() completionHandler:^(NSModalResponse response) {
+    NSWindow *host = dashboard();
+    if (!host) return;
+    updateSheetOpen = YES;
+    syncSettingsPanel();
+    [alert beginSheetModalForWindow:host completionHandler:^(NSModalResponse response) {
+        updateSheetOpen = NO;
         if (managedInstall) {
-            BOOL enabled = alert.suppressionButton.state == NSControlStateValueOn;
-            [defaults setBool:enabled forKey:autoUpdateKey];
+            BOOL box = alert.suppressionButton.state == NSControlStateValueOn;
+            if (box != automatic) [defaults setBool:box forKey:autoUpdateKey];
+            BOOL enabled = [defaults boolForKey:autoUpdateKey];
             if (offer) updateQueued = response == NSAlertFirstButtonReturn || (enabled && response != NSAlertSecondButtonReturn);
             else if (!enabled) updateQueued = NO;
         }
+        syncSettingsPanel();
         if (response == (offer ? NSAlertThirdButtonReturn : NSAlertSecondButtonReturn)) {
             [NSWorkspace.sharedWorkspace openURL:[NSURL URLWithString:@"https://github.com/izadoesdev/homebrew-tap/releases/latest"]];
         }
@@ -560,16 +613,23 @@ void raster_check_updates(void) {
     if (!dashboard().attachedSheet) checkRelease(YES);
 }
 
+static BOOL updateCheckOverdue(void) {
+    id previous = [NSUserDefaults.standardUserDefaults objectForKey:@"LastRasterUpdateCheck"];
+    if (![previous isKindOfClass:NSDate.class]) return YES;
+    NSTimeInterval elapsed = -[(NSDate *)previous timeIntervalSinceNow];
+    return elapsed < 0 || elapsed >= 24 * 60 * 60;
+}
+
 void raster_updates_init(bool managed) {
     managedInstall = managed;
     if (!managed) return;
-    NSDate *previous = [NSUserDefaults.standardUserDefaults objectForKey:@"LastRasterUpdateCheck"];
+    id previous = [NSUserDefaults.standardUserDefaults objectForKey:@"LastRasterUpdateCheck"];
     NSTimeInterval day = 24 * 60 * 60;
     NSTimer *timer = [NSTimer scheduledTimerWithTimeInterval:day repeats:YES block:^(__unused NSTimer *timer) {
         checkRelease(NO);
     }];
-    if (previous && -previous.timeIntervalSinceNow < day && previous.timeIntervalSinceNow <= 0)
-        timer.fireDate = [previous dateByAddingTimeInterval:day];
+    if ([previous isKindOfClass:NSDate.class] && !updateCheckOverdue())
+        timer.fireDate = [(NSDate *)previous dateByAddingTimeInterval:day];
     else checkRelease(NO);
 }
 
@@ -747,7 +807,35 @@ static const struct {
 static const size_t processKeyCount = sizeof processKeys / sizeof *processKeys;
 
 void raster_minimize(void) {
-    [NSApp.keyWindow performMiniaturize:nil];
+    NSWindow *key = NSApp.keyWindow;
+    if (!(key.styleMask & NSWindowStyleMaskMiniaturizable)) return;
+    if ([key isKindOfClass:NSPanel.class]) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (key.visible && !key.miniaturized) [key performMiniaturize:nil];
+        });
+    } else {
+        [key performMiniaturize:nil];
+    }
+}
+
+bool raster_close_window(void) {
+    NSWindow *key = NSApp.keyWindow;
+    if (!key || key.sheet) return false;
+    if ([key isKindOfClass:NSPanel.class]) {
+        if (key.styleMask & NSWindowStyleMaskClosable) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                if (key.visible) [key performClose:nil];
+            });
+        }
+        return false;
+    }
+    return key == dashboard();
+}
+
+void raster_show_dashboard(void) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [RasterMenuChoice showDashboard:nil];
+    });
 }
 
 void raster_shortcuts(void) {
@@ -775,6 +863,7 @@ void raster_shortcuts(void) {
         row(@"Next / previous filter", @"Tab  /  ⇧Tab");
         row(@"Sort by name", @"⌘0");
         row(@"Sort by CPU, memory, disk, network, GPU", @"⌘1 – ⌘5");
+        row(@"Sort by upload (when network is split)", @"⌘6");
         row(@"Select first result / open actions", @"Return");
         row(@"Select first / last row", @"⌘↑  /  ⌘↓");
         row(@"Extend selection", @"⇧↑  /  ⇧↓");
@@ -798,6 +887,7 @@ void raster_shortcuts(void) {
         row(@"Inspect peak CPU, memory, disk, network, GPU", @"⌥⌘1 – ⌥⌘5");
         row(@"Switch / add device", @"⌘D  /  ⇧⌘D");
         row(@"Toggle remote terminal", @"⌘J");
+        row(@"Settings", @"⌘,");
         row(@"Minimize window", @"⌘M");
         NSSize size = grid.fittingSize;
         panel = [[NSPanel alloc] initWithContentRect:NSMakeRect(0, 0, size.width + 40, size.height + 32)
@@ -992,32 +1082,259 @@ bool raster_process_action(const char *name, const char *path, const MenuProcess
     }
 }
 
+static NSStatusItem *statusItem;
+static NSString *lastStatusDevice, *lastStatusSummary, *lastStatusName;
+
+static void applyMenuBarStatus(void) {
+    if (!showMenuBarStatus()) {
+        if (statusItem) {
+            [NSStatusBar.systemStatusBar removeStatusItem:statusItem];
+            statusItem = nil;
+            lastStatusName = nil;
+        }
+        return;
+    }
+    if (!lastStatusDevice || !lastStatusSummary) return;
+    if (!statusItem) {
+        statusItem = [NSStatusBar.systemStatusBar statusItemWithLength:NSVariableStatusItemLength];
+        statusItem.button.target = RasterMenuChoice.class;
+        statusItem.button.action = @selector(showDashboard:);
+        statusItem.button.font = [NSFont monospacedDigitSystemFontOfSize:11.5 weight:NSFontWeightMedium];
+    }
+    NSString *name = [[lastStatusDevice componentsSeparatedByString:@"@"] lastObject];
+    if (name.length > 14) name = [[name substringToIndex:13] stringByAppendingString:@"…"];
+    NSString *label = [NSString stringWithFormat:@"Raster · %@ · %@", lastStatusDevice, lastStatusSummary];
+    if ([label isEqual:statusItem.button.toolTip]) return;
+    // Reserve both percentages so other menu items stay still as digits change.
+    if (![name isEqual:lastStatusName]) {
+        lastStatusName = name;
+        NSString *widest = [name stringByAppendingString:@"   CPU 100%  RAM 100%"];
+        statusItem.length = ceil([widest sizeWithAttributes:@{NSFontAttributeName:statusItem.button.font}].width) + 12;
+    }
+    statusItem.button.title = [NSString stringWithFormat:@"%@   %@", name, lastStatusSummary];
+    statusItem.button.toolTip = label;
+    statusItem.button.accessibilityLabel = label;
+}
+
 void raster_status(const char *device, const char *summary) {
     @autoreleasepool {
-        static NSStatusItem *status;
-        if (!status) {
-            dashboard();
-            status = [NSStatusBar.systemStatusBar statusItemWithLength:NSVariableStatusItemLength];
-            status.button.target = RasterMenuChoice.class;
-            status.button.action = @selector(showDashboard:);
-            status.button.font = [NSFont monospacedDigitSystemFontOfSize:11.5 weight:NSFontWeightMedium];
+        dashboard();
+        lastStatusDevice = [NSString stringWithUTF8String:device];
+        lastStatusSummary = [NSString stringWithUTF8String:summary];
+        applyMenuBarStatus();
+    }
+}
+
+@interface RasterSettingsPanel : NSPanel
+@end
+@implementation RasterSettingsPanel
+- (void)cancelOperation:(id)sender { [self performClose:sender]; }
+- (void)keyDown:(NSEvent *)event {
+    NSEventModifierFlags mods = event.modifierFlags & (
+        NSEventModifierFlagCommand | NSEventModifierFlagOption |
+        NSEventModifierFlagControl | NSEventModifierFlagShift);
+    if (mods == 0 && event.keyCode == 53) {
+        [self cancelOperation:nil];
+        return;
+    }
+    [super keyDown:event];
+}
+- (BOOL)performKeyEquivalent:(NSEvent *)event {
+    NSEventModifierFlags mods = event.modifierFlags & (
+        NSEventModifierFlagCommand | NSEventModifierFlagOption |
+        NSEventModifierFlagControl | NSEventModifierFlagShift);
+    if ((mods == NSEventModifierFlagCommand && [event.charactersIgnoringModifiers isEqualToString:@"."]) ||
+        (mods == (NSEventModifierFlagCommand | NSEventModifierFlagShift) && [event.characters isEqualToString:@"."])) {
+        [self cancelOperation:nil];
+        return YES;
+    }
+    return [super performKeyEquivalent:event];
+}
+@end
+
+@interface RasterSettingsController : NSObject
+@property (strong) NSSwitch *menuBarToggle;
+@property (strong) NSSwitch *splitNetworkToggle;
+@property (strong) NSSwitch *relativeNetworkToggle;
+@property (strong) NSSwitch *autoUpdateToggle;
+@end
+@implementation RasterSettingsController
+- (void)toggleMenuBar:(NSSwitch *)sender {
+    [NSUserDefaults.standardUserDefaults setBool:(sender.state == NSControlStateValueOn) forKey:menuBarKey];
+    applyMenuBarStatus();
+}
+- (void)toggleSplitNetwork:(NSSwitch *)sender {
+    [NSUserDefaults.standardUserDefaults setBool:(sender.state == NSControlStateValueOn) forKey:splitNetworkKey];
+    if (settingsChangedCallback) settingsChangedCallback();
+}
+- (void)toggleRelativeNetwork:(NSSwitch *)sender {
+    [NSUserDefaults.standardUserDefaults setBool:(sender.state == NSControlStateValueOn) forKey:relativeNetworkKey];
+    if (settingsChangedCallback) settingsChangedCallback();
+}
+- (void)toggleAutoUpdate:(NSSwitch *)sender {
+    BOOL enabled = sender.state == NSControlStateValueOn;
+    [NSUserDefaults.standardUserDefaults setBool:enabled forKey:autoUpdateKey];
+    if (!enabled) updateQueued = NO;
+    else if (managedInstall && updateCheckOverdue()) checkRelease(NO);
+}
+@end
+
+static RasterSettingsPanel *settingsPanel;
+static RasterSettingsController *settingsController;
+
+static void syncSettingsPanel(void) {
+    if (!settingsController) return;
+    settingsController.menuBarToggle.state = showMenuBarStatus() ? NSControlStateValueOn : NSControlStateValueOff;
+    settingsController.splitNetworkToggle.state = raster_split_network_columns() ? NSControlStateValueOn : NSControlStateValueOff;
+    settingsController.relativeNetworkToggle.state = raster_relative_network_graph() ? NSControlStateValueOn : NSControlStateValueOff;
+    settingsController.autoUpdateToggle.enabled = managedInstall && !updateSheetOpen;
+    settingsController.autoUpdateToggle.state = (managedInstall && [NSUserDefaults.standardUserDefaults boolForKey:autoUpdateKey])
+        ? NSControlStateValueOn : NSControlStateValueOff;
+}
+
+void raster_settings(void) {
+    @autoreleasepool {
+        dashboard();
+        if (!settingsPanel.visible && dashboard().attachedSheet) return;
+        if (!settingsPanel) {
+            settingsController = [RasterSettingsController new];
+            const CGFloat width = 420, margin = 20, inner = width - 2 * margin;
+            NSView *content = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, width, 10)];
+
+            NSTextField *(^heading)(NSString *) = ^(NSString *text) {
+                NSTextField *label = [NSTextField labelWithString:text];
+                label.font = [NSFont systemFontOfSize:12 weight:NSFontWeightSemibold];
+                label.textColor = NSColor.secondaryLabelColor;
+                return label;
+            };
+            NSView *(^toggleRow)(NSString *, NSString *, SEL, NSSwitch *__strong *) = ^(NSString *title, NSString *detail, SEL action, NSSwitch *__strong *outSwitch) {
+                NSSwitch *toggle = [NSSwitch new];
+                toggle.target = settingsController;
+                toggle.action = action;
+                toggle.accessibilityLabel = title;
+                toggle.accessibilityHelp = detail;
+                [toggle sizeToFit];
+                *outSwitch = toggle;
+
+                CGFloat textWidth = inner - toggle.frame.size.width - 16;
+                NSTextField *titleLabel = [NSTextField labelWithString:title];
+                titleLabel.font = [NSFont systemFontOfSize:13 weight:NSFontWeightRegular];
+                titleLabel.textColor = NSColor.labelColor;
+                [titleLabel sizeToFit];
+
+                NSTextField *noteLabel = [NSTextField wrappingLabelWithString:detail];
+                noteLabel.font = [NSFont systemFontOfSize:11.5];
+                noteLabel.textColor = NSColor.secondaryLabelColor;
+                noteLabel.preferredMaxLayoutWidth = textWidth;
+                NSSize noteSize = noteLabel.fittingSize;
+
+                CGFloat textHeight = titleLabel.frame.size.height + 2 + noteSize.height;
+                CGFloat rowHeight = MAX(textHeight, toggle.frame.size.height);
+                NSView *row = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, inner, ceil(rowHeight))];
+
+                CGFloat textTop = row.frame.size.height - (row.frame.size.height - textHeight) / 2;
+                titleLabel.frame = NSMakeRect(0, textTop - titleLabel.frame.size.height, textWidth, titleLabel.frame.size.height);
+                noteLabel.frame = NSMakeRect(0, textTop - titleLabel.frame.size.height - 2 - noteSize.height, textWidth, noteSize.height);
+                toggle.frame = NSMakeRect(
+                    inner - toggle.frame.size.width,
+                    round((row.frame.size.height - toggle.frame.size.height) / 2),
+                    toggle.frame.size.width,
+                    toggle.frame.size.height
+                );
+                [row addSubview:titleLabel];
+                [row addSubview:noteLabel];
+                [row addSubview:toggle];
+                return row;
+            };
+            NSBox *(^separator)(void) = ^{
+                NSBox *line = [NSBox new];
+                line.boxType = NSBoxSeparator;
+                return line;
+            };
+
+            NSSwitch *menuSwitch, *splitSwitch, *relativeSwitch, *updateSwitch;
+            NSView *menuRow = toggleRow(
+                @"Show usage in menu bar",
+                @"Display live CPU and RAM usage for the active device in the macOS menu bar.",
+                @selector(toggleMenuBar:),
+                &menuSwitch
+            );
+            NSView *splitRow = toggleRow(
+                @"Separate Download and Upload columns",
+                @"Split the Network column into sortable Download and Upload columns in the process list.",
+                @selector(toggleSplitNetwork:),
+                &splitSwitch
+            );
+            NSView *relativeRow = toggleRow(
+                @"Keep download and upload graphs relative",
+                @"Scale both network traces together so small uploads don’t look large next to big downloads.",
+                @selector(toggleRelativeNetwork:),
+                &relativeSwitch
+            );
+            NSView *updateRow = toggleRow(
+                @"Automatically install updates on quit",
+                managedInstall
+                    ? @"Checks GitHub daily and upgrades via Homebrew when you quit Raster."
+                    : @"Automatic updates require a Homebrew installation.",
+                @selector(toggleAutoUpdate:),
+                &updateSwitch
+            );
+            updateSwitch.enabled = managedInstall;
+
+            settingsController.menuBarToggle = menuSwitch;
+            settingsController.splitNetworkToggle = splitSwitch;
+            settingsController.relativeNetworkToggle = relativeSwitch;
+            settingsController.autoUpdateToggle = updateSwitch;
+
+            NSBox *div1 = separator();
+            NSBox *div2 = separator();
+            NSArray<NSView *> *items = @[
+                heading(@"Menu Bar"), menuRow,
+                div1,
+                heading(@"Network"), splitRow, relativeRow,
+                div2,
+                heading(@"Updates"), updateRow,
+            ];
+            CGFloat gaps[] = {0, 8, 14, 14, 8, 12, 14, 14, 8};
+            CGFloat heights[9];
+            CGFloat total = margin * 2;
+            for (size_t i = 0; i < items.count; i++) {
+                if (items[i] == div1 || items[i] == div2) {
+                    heights[i] = 1;
+                } else if (items[i].frame.size.height > 1) {
+                    heights[i] = items[i].frame.size.height;
+                } else {
+                    heights[i] = items[i].fittingSize.height;
+                }
+                total += heights[i] + gaps[i];
+            }
+            content.frame = NSMakeRect(0, 0, width, ceil(total));
+            CGFloat y = content.frame.size.height - margin;
+            for (size_t i = 0; i < items.count; i++) {
+                y -= gaps[i] + heights[i];
+                items[i].frame = NSMakeRect(margin, y, inner, heights[i]);
+                [content addSubview:items[i]];
+            }
+
+            settingsPanel = [[RasterSettingsPanel alloc] initWithContentRect:content.frame
+                styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable
+                backing:NSBackingStoreBuffered defer:NO];
+            settingsPanel.title = @"Settings";
+            settingsPanel.releasedWhenClosed = NO;
+            settingsPanel.hidesOnDeactivate = NO;
+            settingsPanel.collectionBehavior = NSWindowCollectionBehaviorMoveToActiveSpace |
+                                               NSWindowCollectionBehaviorFullScreenAuxiliary;
+            settingsPanel.appearance = [NSAppearance appearanceNamed:NSAppearanceNameDarkAqua];
+            settingsPanel.autorecalculatesKeyViewLoop = YES;
+            settingsPanel.contentView = content;
+            [settingsPanel recalculateKeyViewLoop];
+            settingsPanel.initialFirstResponder = menuSwitch;
+            [settingsPanel center];
         }
-        NSString *host = [NSString stringWithUTF8String:device];
-        NSString *name = [[host componentsSeparatedByString:@"@"] lastObject];
-        if (name.length > 14) name = [[name substringToIndex:13] stringByAppendingString:@"…"];
-        NSString *brief = [NSString stringWithUTF8String:summary];
-        NSString *label = [NSString stringWithFormat:@"Raster · %@ · %@", host, brief];
-        if ([label isEqual:status.button.toolTip]) return;
-        // Reserve both percentages so other menu items stay still as digits change.
-        static NSString *lastName;
-        if (![name isEqual:lastName]) {
-            lastName = name;
-            NSString *widest = [name stringByAppendingString:@"   CPU 100%  RAM 100%"];
-            status.length = ceil([widest sizeWithAttributes:@{NSFontAttributeName:status.button.font}].width) + 12;
-        }
-        status.button.title = [NSString stringWithFormat:@"%@   %@", name, brief];
-        status.button.toolTip = label;
-        status.button.accessibilityLabel = label;
+        syncSettingsPanel();
+        applyMenuBarStatus();
+        if (settingsChangedCallback) settingsChangedCallback();
+        [settingsPanel makeKeyAndOrderFront:nil];
     }
 }
 
@@ -1148,14 +1465,19 @@ int raster_device_menu(char *target, size_t capacity, bool add, int *terminal, b
 // One layer per chart lets the compositor scroll the trace without waking GPUI every frame.
 typedef struct {
     CALayer *clip, *dots;
-    CAShapeLayer *line, *area;
+    CAShapeLayer *line, *area, *secondary;
     CATextLayer *number;
-    NSData *samples;
+    NSData *samples, *secondarySamples;
     double tick;
     BOOL rolling;
 } Plot;
 enum { PlotCount = 5 };
 static Plot plots[PlotCount];
+
+static CGColorRef rgbColor(unsigned rgb) {
+    return [NSColor colorWithSRGBRed:((rgb >> 16) & 255) / 255.0
+        green:((rgb >> 8) & 255) / 255.0 blue:(rgb & 255) / 255.0 alpha:1].CGColor;
+}
 
 void raster_clear_plot(unsigned index) {
     if (index >= PlotCount) return;
@@ -1189,7 +1511,11 @@ void raster_number(unsigned index, const char *text, bool live, double x, double
     if (!view.layer || index >= PlotCount) return;
     CATextLayer *label = plots[index].number;
     NSString *value = [NSString stringWithUTF8String:text];
-    CGRect frame = CGRectMake(x + 11, NSHeight(view.bounds) - y - h + 1, w - 15, h - 4);
+    BOOL dual = [value containsString:@"\n"];
+    BOOL compact = h <= 30;
+    CGRect frame = dual
+        ? CGRectMake(x + 11, NSHeight(view.bounds) - y - h, w - 15, compact ? h - 1 : h - 2)
+        : CGRectMake(x + 11, NSHeight(view.bounds) - y - h + 1, w - 15, h - 4);
     BOOL resize = !CGRectEqualToRect(frame, label.frame) || label.contentsScale != view.window.backingScaleFactor;
     BOOL changed = ![[(NSAttributedString *)label.string string] isEqualToString:value];
     if (!live) [label removeAllAnimations];
@@ -1199,6 +1525,7 @@ void raster_number(unsigned index, const char *text, bool live, double x, double
     if (!label) {
         label = plots[index].number = [CATextLayer layer];
         label.zPosition = 1;
+        label.wrapped = NO;
         [view.layer addSublayer:label];
     }
     label.frame = frame;
@@ -1209,17 +1536,55 @@ void raster_number(unsigned index, const char *text, bool live, double x, double
         fade.type = kCATransitionFade;
         [label addAnimation:fade forKey:kCATransition];
     }
-    BOOL compact = h <= 30;
-    NSMutableAttributedString *string = [[NSMutableAttributedString alloc] initWithString:value attributes:@{
-        NSFontAttributeName: [NSFont monospacedDigitSystemFontOfSize:compact ? 21 : 25 weight:NSFontWeightMedium],
-        NSForegroundColorAttributeName: [NSColor colorWithWhite:0.95 alpha:1]
-    }];
-    NSRange space = [value rangeOfString:@" "];
-    if (space.location != NSNotFound) {
-        [string addAttributes:@{
-            NSFontAttributeName: [NSFont systemFontOfSize:compact ? 12 : 13],
-            NSForegroundColorAttributeName: [NSColor colorWithSRGBRed:0.69 green:0.69 blue:0.72 alpha:1],
-        } range:NSMakeRange(space.location, value.length - space.location)];
+    NSColor *unitColor = [NSColor colorWithSRGBRed:0.69 green:0.69 blue:0.72 alpha:1];
+    NSMutableAttributedString *string;
+    if (dual) {
+        NSMutableParagraphStyle *para = [NSMutableParagraphStyle new];
+        CGFloat lineHeight = compact ? 13.5 : 16.5;
+        para.minimumLineHeight = lineHeight;
+        para.maximumLineHeight = lineHeight;
+        string = [[NSMutableAttributedString alloc] initWithString:value attributes:@{
+            NSFontAttributeName: [NSFont monospacedDigitSystemFontOfSize:compact ? 12.0 : 14.5 weight:NSFontWeightMedium],
+            NSForegroundColorAttributeName: [NSColor colorWithWhite:0.95 alpha:1],
+            NSParagraphStyleAttributeName: para,
+        }];
+        NSFont *arrowFont = [NSFont systemFontOfSize:compact ? 11.5 : 13.5 weight:NSFontWeightMedium];
+        NSFont *unitFont = [NSFont systemFontOfSize:compact ? 10.0 : 11.5];
+        NSColor *downColor = [NSColor colorWithSRGBRed:0x72 / 255.0 green:0xdf / 255.0 blue:0xb0 / 255.0 alpha:1];
+        NSColor *upColor = [NSColor colorWithSRGBRed:0x76 / 255.0 green:0xae / 255.0 blue:0xff / 255.0 alpha:1];
+        [value enumerateSubstringsInRange:NSMakeRange(0, value.length)
+                                  options:NSStringEnumerationByLines
+                               usingBlock:^(NSString *line, NSRange range, NSRange __unused enclosing, BOOL __unused *stop) {
+            if (!range.length) return;
+            unichar ch = [line characterAtIndex:0];
+            if (ch == 0x2193 || ch == 0x2191) {
+                [string addAttributes:@{
+                    NSFontAttributeName: arrowFont,
+                    NSForegroundColorAttributeName: ch == 0x2193 ? downColor : upColor,
+                } range:NSMakeRange(range.location, 1)];
+            }
+            if (range.length > 2) {
+                NSRange space = [line rangeOfString:@" " options:0 range:NSMakeRange(2, range.length - 2)];
+                if (space.location != NSNotFound) {
+                    [string addAttributes:@{
+                        NSFontAttributeName: unitFont,
+                        NSForegroundColorAttributeName: unitColor,
+                    } range:NSMakeRange(range.location + space.location, range.length - space.location)];
+                }
+            }
+        }];
+    } else {
+        string = [[NSMutableAttributedString alloc] initWithString:value attributes:@{
+            NSFontAttributeName: [NSFont monospacedDigitSystemFontOfSize:compact ? 21 : 25 weight:NSFontWeightMedium],
+            NSForegroundColorAttributeName: [NSColor colorWithWhite:0.95 alpha:1]
+        }];
+        NSRange space = [value rangeOfString:@" "];
+        if (space.location != NSNotFound) {
+            [string addAttributes:@{
+                NSFontAttributeName: [NSFont systemFontOfSize:compact ? 12 : 13],
+                NSForegroundColorAttributeName: unitColor,
+            } range:NSMakeRange(space.location, value.length - space.location)];
+        }
     }
     label.string = string;
     [CATransaction commit];
@@ -1276,8 +1641,9 @@ static CGPathRef curve(const float *values, size_t n, CGFloat step, CGFloat h,
     return path;
 }
 
-void raster_plot(unsigned index, unsigned rgb, const float *samples, size_t n, double tick,
-                 bool live, double x, double y, double w, double h) {
+void raster_plot(unsigned index, unsigned rgb, const float *samples,
+                 unsigned secondaryRgb, const float *secondary, size_t n,
+                 double tick, bool live, double x, double y, double w, double h) {
     NSView *view = dashboard().contentView;
     if (!view.layer || index >= PlotCount || w < 2 || h < 2) return;
     Plot *p = &plots[index];
@@ -1285,10 +1651,15 @@ void raster_plot(unsigned index, unsigned rgb, const float *samples, size_t n, d
     BOOL resize = !CGRectEqualToRect(frame, p->clip.frame) ||
                   p->line.contentsScale != view.window.backingScaleFactor;
     size_t count = p->samples.length / sizeof(float);
-    if (!resize && p->tick == tick && count == n && (!n || !memcmp(samples, p->samples.bytes, n * sizeof(float)))) {
+    size_t secondaryCount = p->secondarySamples.length / sizeof(float);
+    BOOL samePrimary = count == n && (!n || !memcmp(samples, p->samples.bytes, n * sizeof(float)));
+    BOOL sameSecondary = (!secondary && !secondaryCount) ||
+        (secondary && secondaryCount == n && (!n || !memcmp(secondary, p->secondarySamples.bytes, n * sizeof(float))));
+    if (!resize && p->tick == tick && samePrimary && sameSecondary) {
         if (!live) {
             [p->line removeAnimationForKey:@"path"];
             [p->area removeAnimationForKey:@"path"];
+            [p->secondary removeAnimationForKey:@"path"];
         }
         return;
     }
@@ -1305,8 +1676,7 @@ void raster_plot(unsigned index, unsigned rgb, const float *samples, size_t n, d
         p->area = [CAShapeLayer layer];
         p->dots.mask = p->area;
         p->line = [CAShapeLayer layer];
-        p->line.strokeColor = [NSColor colorWithSRGBRed:(rgb >> 16) / 255.0
-            green:((rgb >> 8) & 255) / 255.0 blue:(rgb & 255) / 255.0 alpha:1].CGColor;
+        p->line.strokeColor = rgbColor(rgb);
         p->line.lineWidth = 1.8;
         p->line.lineJoin = kCALineJoinRound;
         p->line.fillColor = nil;
@@ -1314,27 +1684,51 @@ void raster_plot(unsigned index, unsigned rgb, const float *samples, size_t n, d
         [p->clip addSublayer:p->line];
         [view.layer addSublayer:p->clip];
     }
+    if (secondary && !p->secondary) {
+        p->secondary = [CAShapeLayer layer];
+        p->secondary.frame = p->clip.bounds;
+        p->secondary.contentsScale = view.window.backingScaleFactor;
+        p->secondary.strokeColor = rgbColor(secondaryRgb);
+        p->secondary.lineWidth = 1.6;
+        p->secondary.lineJoin = kCALineJoinRound;
+        p->secondary.fillColor = nil;
+        [p->clip insertSublayer:p->secondary below:p->line];
+    }
     p->clip.frame = frame;
     if (resize) {
         p->dots.frame = p->line.frame = p->area.frame = p->clip.bounds;
         p->area.contentsScale = p->line.contentsScale = view.window.backingScaleFactor;
+        if (p->secondary) {
+            p->secondary.frame = p->clip.bounds;
+            p->secondary.contentsScale = view.window.backingScaleFactor;
+        }
         dither(p->dots, p->line.strokeColor);
     }
     const float *old = p->samples.bytes;
-    float first[2];
+    const float *oldSecondary = p->secondarySamples.bytes;
+    float first[2], firstSecondary[2];
     if (count == 1 && n == 2) {
         // A lone sample is drawn as a horizontal line across the whole plot.
         first[0] = first[1] = old[0];
         old = first;
+        if (secondary && secondaryCount == 1) {
+            firstSecondary[0] = firstSecondary[1] = oldSecondary[0];
+            oldSecondary = firstSecondary;
+            secondaryCount = 2;
+        }
         count = 2;
     }
     BOOL advance = !resize && live && count >= 2 && (n == count || n == count + 1)
-                   && tick > p->tick && tick - p->tick < 1.5;
+                   && tick > p->tick && tick - p->tick < 1.5
+                   && (!secondary || secondaryCount == count);
     // Gaps in a metric have to break both paths at the same vertex.
-    for (size_t i = n == count; advance && i < count; i++)
+    for (size_t i = n == count; advance && i < count; i++) {
         if ((old[i] < 0) != (samples[i - (n == count)] < 0)) advance = NO;
+        if (secondary && (oldSecondary[i] < 0) != (secondary[i - (n == count)] < 0)) advance = NO;
+    }
 
     p->rolling = n == count;
+    CFTimeInterval now = CACurrentMediaTime();
     for (int fill = 0; fill <= 1; fill++) {
         CAShapeLayer *shape = fill ? p->area : p->line;
         CGPathRef end = curve(samples, n, w / MAX(1, (NSInteger)n-1), h,
@@ -1349,11 +1743,32 @@ void raster_plot(unsigned index, unsigned rgb, const float *samples, size_t n, d
         move.fromValue = CFBridgingRelease(curve(old, count, w/(count-1), h, NO, YES, samples[n-1], fill));
         move.toValue = (__bridge id)shape.path;
         move.duration = 1.0;
-        move.beginTime = CACurrentMediaTime();
+        move.beginTime = now;
         move.timingFunction = [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionLinear];
         [shape addAnimation:move forKey:@"path"];
     }
+    if (secondary) {
+        CGPathRef end = curve(secondary, n, w / MAX(1, (NSInteger)n - 1), h,
+                              advance && n == count, NO, advance ? oldSecondary[0] : 0, NO);
+        p->secondary.path = end;
+        CGPathRelease(end);
+        if (!advance) {
+            [p->secondary removeAnimationForKey:@"path"];
+        } else {
+            CABasicAnimation *move = [CABasicAnimation animationWithKeyPath:@"path"];
+            move.fromValue = CFBridgingRelease(curve(oldSecondary, count, w / (count - 1), h, NO, YES, secondary[n - 1], NO));
+            move.toValue = (__bridge id)p->secondary.path;
+            move.duration = 1.0;
+            move.beginTime = now;
+            move.timingFunction = [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionLinear];
+            [p->secondary addAnimation:move forKey:@"path"];
+        }
+    } else if (p->secondary) {
+        p->secondary.path = NULL;
+        [p->secondary removeAnimationForKey:@"path"];
+    }
     p->samples = [NSData dataWithBytes:samples length:n * sizeof(float)];
+    p->secondarySamples = secondary ? [NSData dataWithBytes:secondary length:n * sizeof(float)] : nil;
     p->tick = tick;
     [CATransaction commit];
 }
@@ -1374,7 +1789,7 @@ void raster_readout(const char *value, double x, double y, double width, double 
         view.accessibilityElement = YES;
         view.accessibilityRole = NSAccessibilityGroupRole;
         view.accessibilityLabel = @"System usage";
-        view.accessibilityHelp = @"Command D switches devices. Command Shift D adds a device. Command J toggles the remote terminal. Command slash shows keyboard shortcuts. Command M minimizes the window. Command I switches between the Processes and Hardware tabs on this Mac. Command F searches. Tab and Shift Tab change the filter. Command 0 through 5 sorts available columns. Option Command 1 through 5 inspects chart peaks. Left and right browse history. Up and down select rows, then right expands and left collapses. Command click toggles a row. Shift selects a range. Command A selects all results. Return selects the first result or opens process actions. Command C copies selected process IDs. Command Delete asks to kill the selection. Space pauses or returns to live.";
+        view.accessibilityHelp = @"Command comma opens settings. Command D switches devices. Command Shift D adds a device. Command J toggles the remote terminal. Command slash shows keyboard shortcuts. Command M minimizes the window. Command I switches between the Processes and Hardware tabs on this Mac. Command F searches. Tab and Shift Tab change the filter. Command 0 through 5 sorts available columns, and Command 6 sorts by upload when network columns are split. Option Command 1 through 5 inspects chart peaks. Left and right browse history. Up and down select rows, then right expands and left collapses. Command click toggles a row. Shift selects a range. Command A selects all results. Return selects the first result or opens process actions. Command C copies selected process IDs. Command Delete asks to kill the selection. Space pauses or returns to live.";
     }
     if (!value) {
         if (items.count > next) [items removeObjectsInRange:NSMakeRange(next, items.count - next)];
