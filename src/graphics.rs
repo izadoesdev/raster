@@ -33,21 +33,26 @@ unsafe extern "C" {
     fn raster_readout(value: *const libc::c_char, x: f64, y: f64, width: f64, height: f64);
 }
 
-pub fn terminal() -> impl IntoElement {
-    div().flex_1().min_h_0().p(px(12.)).child(
-        canvas(
-            |_, _, _| (),
-            |bounds, _, _, _| unsafe {
-                raster_terminal_frame(
-                    bounds.left().into(),
-                    bounds.top().into(),
-                    bounds.size.width.into(),
-                    bounds.size.height.into(),
-                );
-            },
-        )
-        .size_full(),
+fn native_canvas(paint: impl FnOnce(f64, f64, f64, f64) + 'static) -> Canvas<()> {
+    canvas(
+        |_, _, _| (),
+        move |bounds, _, _, _| {
+            paint(
+                bounds.left().into(),
+                bounds.top().into(),
+                bounds.size.width.into(),
+                bounds.size.height.into(),
+            )
+        },
     )
+}
+
+pub fn terminal() -> impl IntoElement {
+    div()
+        .flex_1()
+        .min_h_0()
+        .p(px(12.))
+        .child(native_canvas(|x, y, w, h| unsafe { raster_terminal_frame(x, y, w, h) }).size_full())
 }
 
 pub fn menu_status(device: &str, summary: &str) {
@@ -58,21 +63,11 @@ pub fn menu_status(device: &str, summary: &str) {
 
 // Feed AppKit the same labels and on-screen bounds GPUI actually painted.
 pub fn readout(value: Option<String>) -> impl IntoElement {
-    canvas(
-        |_, _, _| (),
-        move |bounds, _, _, _| {
-            let value = value.map(|s| CString::new(s).unwrap_or_default());
-            unsafe {
-                raster_readout(
-                    value.as_ref().map_or(std::ptr::null(), |s| s.as_ptr()),
-                    bounds.left().into(),
-                    bounds.top().into(),
-                    bounds.size.width.into(),
-                    bounds.size.height.into(),
-                );
-            }
-        },
-    )
+    native_canvas(move |x, y, w, h| {
+        let value = value.map(|s| CString::new(s).unwrap_or_default());
+        let text = value.as_ref().map_or(std::ptr::null(), |s| s.as_ptr());
+        unsafe { raster_readout(text, x, y, w, h) };
+    })
     .absolute()
     .top_0()
     .left_0()
@@ -80,26 +75,28 @@ pub fn readout(value: Option<String>) -> impl IntoElement {
 }
 
 #[derive(Default)]
-pub struct Icons(RefCell<HashMap<(String, u32), Arc<RenderImage>>>);
+pub struct Icons(RefCell<HashMap<(SharedString, u32), Arc<RenderImage>>>);
 
 impl Icons {
-    pub fn get(&self, key: &str, side: f32, tint: u32) -> Div {
+    pub fn get(&self, key: impl Into<SharedString>, side: f32, tint: u32) -> Div {
         let mut cache = self.0.borrow_mut();
-        let image = cache.entry((key.to_string(), tint)).or_insert_with(|| {
-            let mut pixels = RgbaImage::new(64, 64);
-            if let Ok(name) = CString::new(key) {
-                // AppKit draws synchronously on the UI thread into this 64x64 BGRA buffer.
-                unsafe {
-                    raster_icon(name.as_ptr(), pixels.as_mut_ptr(), 64);
+        let image = cache
+            .entry((key.into(), tint))
+            .or_insert_with_key(|(key, _)| {
+                let mut pixels = RgbaImage::new(64, 64);
+                if let Ok(name) = CString::new(key.as_str()) {
+                    // AppKit draws synchronously on the UI thread into this 64x64 BGRA buffer.
+                    unsafe {
+                        raster_icon(name.as_ptr(), pixels.as_mut_ptr(), 64);
+                    }
                 }
-            }
-            if tint != 0 {
-                for p in pixels.pixels_mut() {
-                    p.0 = [tint as u8, (tint >> 8) as u8, (tint >> 16) as u8, p.0[3]];
+                if tint != 0 {
+                    for p in pixels.pixels_mut() {
+                        p.0 = [tint as u8, (tint >> 8) as u8, (tint >> 16) as u8, p.0[3]];
+                    }
                 }
-            }
-            Arc::new(RenderImage::new([Frame::new(pixels)]))
-        });
+                Arc::new(RenderImage::new([Frame::new(pixels)]))
+            });
         div()
             .flex_none()
             .size(px(side))
@@ -144,6 +141,7 @@ impl Motion {
         }
         if !animate || (self.from - target).abs() < 0.5 {
             self.from = target;
+            return target;
         }
         self.value(now)
     }
@@ -178,23 +176,10 @@ fn approach(window: &mut Window, id: ElementId, target: f32, animate: bool, limi
 }
 
 pub fn number(metric: crate::Column, text: String, compact: bool, live: bool) -> impl IntoElement {
-    canvas(
-        |_, _, _| (),
-        move |bounds, _, _, _| {
-            let text = CString::new(text).unwrap_or_default();
-            unsafe {
-                raster_number(
-                    metric as u32 - 1,
-                    text.as_ptr(),
-                    live,
-                    bounds.left().into(),
-                    bounds.top().into(),
-                    bounds.size.width.into(),
-                    bounds.size.height.into(),
-                );
-            }
-        },
-    )
+    native_canvas(move |x, y, w, h| {
+        let text = CString::new(text).unwrap_or_default();
+        unsafe { raster_number(metric as u32 - 1, text.as_ptr(), live, x, y, w, h) };
+    })
     .w_full()
     .h(px(if compact { 30. } else { 36. }))
     .flex_none()
@@ -205,10 +190,12 @@ pub fn meter(level: f32, color: u32) -> impl IntoElement {
         |_, _, _| (),
         move |bounds, _, window, _| {
             window.paint_layer(bounds, |window| {
+                let off = Hsla::from(rgb(0x323337));
+                let on = Hsla::from(rgb(color));
                 for i in 0..10 {
                     let lit = (level - i as f32).clamp(0., 1.);
                     let x = bounds.left() + px(i as f32 * 3.);
-                    let tint = Hsla::from(rgb(0x323337)).blend(Hsla::from(rgb(color)).opacity(lit));
+                    let tint = off.blend(on.opacity(lit));
                     window.paint_quad(fill(
                         Bounds::new(point(x, bounds.top()), size(px(2.), bounds.size.height)),
                         tint,

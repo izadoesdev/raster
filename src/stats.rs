@@ -1,4 +1,6 @@
-use std::{collections::HashMap, mem, path::Path, process::Command, sync::Arc};
+use std::{
+    borrow::Cow, cell::LazyCell, collections::HashMap, mem, path::Path, process::Command, sync::Arc,
+};
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -103,8 +105,9 @@ pub struct Group {
     pub members: Vec<Process>,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
 pub enum GroupBy {
+    #[default]
     App,
     Process,
     Project,
@@ -114,22 +117,21 @@ pub fn project_root(dir: &Path) -> Option<&Path> {
     dir.ancestors().find(|p| p.join(".git").exists())
 }
 
+// T must be the zero-initializable Darwin output type for this flavor.
+unsafe fn proc_info<T>(pid: i32, flavor: i32) -> Option<T> {
+    let mut info: T = unsafe { mem::zeroed() };
+    let size = mem::size_of::<T>() as i32;
+    let n = unsafe { libc::proc_pidinfo(pid, flavor, 0, (&raw mut info).cast(), size) };
+    (n == size).then_some(info)
+}
+
 // Only project queries need a working directory. Never run git in another process's directory.
-fn project(pid: i32, cache: &mut HashMap<String, Option<Arc<str>>>) -> Option<Arc<str>> {
-    let mut info: libc::proc_vnodepathinfo = unsafe { mem::zeroed() };
-    let size = mem::size_of_val(&info) as i32;
-    let n = unsafe {
-        libc::proc_pidinfo(
-            pid,
-            libc::PROC_PIDVNODEPATHINFO,
-            0,
-            (&raw mut info).cast(),
-            size,
-        )
-    };
-    if n != size {
-        return None;
-    }
+fn project<'a>(
+    pid: i32,
+    cache: &mut HashMap<String, Option<usize>>,
+    groups: &'a mut Vec<Group>,
+) -> Option<&'a mut Group> {
+    let info: libc::proc_vnodepathinfo = unsafe { proc_info(pid, libc::PROC_PIDVNODEPATHINFO)? };
     let path = info.pvi_cdir.vip_path.as_flattened();
     // Darwin returns a fixed-size, NUL-terminated char array.
     let bytes = unsafe { std::slice::from_raw_parts(path.as_ptr().cast(), path.len()) };
@@ -140,24 +142,41 @@ fn project(pid: i32, cache: &mut HashMap<String, Option<Arc<str>>>) -> Option<Ar
     if !cwd.starts_with('/') {
         return None;
     }
-    cache
-        .entry(cwd.to_owned())
-        .or_insert_with(|| project_root(Path::new(cwd))?.to_str().map(Arc::from))
-        .clone()
-}
-
-fn add_project(groups: &mut HashMap<Arc<str>, Group>, root: Arc<str>, member: Process) {
-    let group = groups.entry(root).or_insert_with_key(|root| Group {
-        key: root.clone(),
-        app: false,
-        usage: Usage::default(),
-        members: Vec::with_capacity(1),
-    });
-    group.usage.add(member.usage);
-    group.members.push(member);
+    if let Some(index) = cache.get(cwd) {
+        return groups.get_mut((*index)?);
+    }
+    let index = project_root(Path::new(cwd))
+        .and_then(Path::to_str)
+        .map(|root| {
+            if let Some(Some(index)) = cache.get(root) {
+                return *index;
+            }
+            let index = groups.len();
+            groups.push(Group::new(root.into(), false));
+            if root != cwd {
+                cache.insert(root.to_owned(), Some(index));
+            }
+            index
+        });
+    cache.insert(cwd.to_owned(), index);
+    groups.get_mut(index?)
 }
 
 impl Group {
+    fn new(key: Arc<str>, app: bool) -> Self {
+        Self {
+            key,
+            app,
+            usage: Usage::default(),
+            members: Vec::with_capacity(1),
+        }
+    }
+
+    fn add(&mut self, pid: i32, path: Arc<str>, usage: Usage) {
+        self.usage.add(usage);
+        self.members.push(Process { pid, path, usage });
+    }
+
     pub fn name(&self) -> &str {
         app_name(&self.key)
     }
@@ -180,7 +199,7 @@ pub struct Report {
 struct Counters {
     remote_user: Option<bool>,
     path: Arc<str>,
-    executable: String,
+    executable: Option<Arc<str>>,
     coalition: Option<u64>,
     parent: i32,
     start: u64,
@@ -236,21 +255,24 @@ fn nettop() -> Option<HashMap<i32, Pair>> {
     Some(text.lines().skip(1).filter_map(net_row).collect())
 }
 
-fn executable(pid: i32) -> String {
-    let mut buf = [0u8; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
+fn shared_path(name: &str, known: Option<&Arc<str>>) -> Arc<str> {
+    known
+        .filter(|path| path.as_ref() == name)
+        .cloned()
+        .unwrap_or_else(|| name.into())
+}
+
+fn executable(pid: i32, buf: &mut [u8]) -> Option<Cow<'_, str>> {
     let n = unsafe { libc::proc_pidpath(pid, buf.as_mut_ptr().cast(), buf.len() as u32) };
-    String::from_utf8_lossy(&buf[..n.max(0) as usize]).into_owned()
+    (n > 0).then(|| String::from_utf8_lossy(&buf[..n as usize]))
 }
 
 fn resource_coalition(pid: i32) -> Option<u64> {
     // XNU proc_info_private.h: resource and jetsam IDs followed by three reserved words.
     const PROC_PIDCOALITIONINFO: i32 = 20;
-    let mut ids = [0u64; 5];
-    let size = mem::size_of_val(&ids) as i32;
-    let n =
-        unsafe { libc::proc_pidinfo(pid, PROC_PIDCOALITIONINFO, 0, ids.as_mut_ptr().cast(), size) };
+    let ids: [u64; 5] = unsafe { proc_info(pid, PROC_PIDCOALITIONINFO)? };
     // Never infer an app from launchd's system coalition or an unrecognized ABI.
-    (n == size && ids[0] > 1).then_some(ids[0])
+    (ids[0] > 1).then_some(ids[0])
 }
 
 fn rusage(pid: i32) -> Option<libc::rusage_info_v2> {
@@ -263,7 +285,7 @@ fn native_counters(
     pid: i32,
     parent: i32,
     path: Arc<str>,
-    executable: String,
+    executable: Option<Arc<str>>,
     r: libc::rusage_info_v2,
     scale: f64,
 ) -> Counters {
@@ -297,25 +319,27 @@ fn read_process(line: &str, scale: f64, previous: Option<&Sample>) -> Option<(i3
     let parent: i32 = next()?.parse().ok()?;
     let rss: u64 = next()?.parse().ok()?;
     let time = next()?;
-    if parent == std::process::id() as i32 && rest == "/bin/ps" {
+    if parent == std::process::id() as i32 && matches!(rest.trim_end(), "/bin/ps" | "ps") {
         return None;
     }
     let usage = rusage(pid);
+    let mut buf = [0; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
     let physical = if usage.is_some() || !rest.starts_with('/') {
-        executable(pid)
+        executable(pid, &mut buf)
     } else {
-        String::new()
+        None
     };
-    let name = if !rest.starts_with('/') && !physical.is_empty() {
-        physical.as_str()
-    } else {
+    let name = if rest.starts_with('/') {
         rest
+    } else {
+        physical.as_deref().unwrap_or(rest)
     };
     // History shares unchanged paths across samples, including protected processes.
-    let path = previous
+    let known = previous
         .and_then(|s| s.processes.get(&pid))
-        .filter(|old| old.path.as_ref() == name)
-        .map_or_else(|| Arc::from(name), |old| old.path.clone());
+        .map(|p| &p.path);
+    let path = shared_path(name, known);
+    let physical = physical.as_deref().map(|s| shared_path(s, Some(&path)));
     if let Some(r) = usage {
         return Some((pid, native_counters(pid, parent, path, physical, r, scale)));
     }
@@ -339,33 +363,24 @@ fn read_process(line: &str, scale: f64, previous: Option<&Sample>) -> Option<(i3
 }
 
 fn refresh(pid: i32, old: &Counters, scale: f64) -> Option<Counters> {
-    if old.start == 0 || old.executable.is_empty() {
+    let physical = old.executable.as_deref()?;
+    if old.start == 0 {
         return None;
     }
     let r = rusage(pid)?;
     // ps preserves launch paths inside app bundles. Only reuse one for the same executable
     // and process lifetime. The parent can change when a process is reparented.
-    let physical = executable(pid);
-    if old.start != r.ri_proc_start_abstime || old.executable != physical {
+    let mut buf = [0; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
+    if old.start != r.ri_proc_start_abstime || physical != executable(pid, &mut buf)? {
         return None;
     }
-    let mut b: libc::proc_bsdshortinfo = unsafe { mem::zeroed() };
-    let size = mem::size_of_val(&b) as i32;
-    let n = unsafe {
-        libc::proc_pidinfo(
-            pid,
-            libc::PROC_PIDT_SHORTBSDINFO,
-            0,
-            (&raw mut b).cast(),
-            size,
-        )
-    };
-    (n == size && b.pbsi_pid == pid as u32).then(|| {
+    let b: libc::proc_bsdshortinfo = unsafe { proc_info(pid, libc::PROC_PIDT_SHORTBSDINFO)? };
+    (b.pbsi_pid == pid as u32).then(|| {
         native_counters(
             pid,
             b.pbsi_ppid as i32,
             old.path.clone(),
-            physical,
+            old.executable.clone(),
             r,
             scale,
         )
@@ -391,8 +406,9 @@ fn process_ids() -> Option<Vec<i32>> {
 fn processes(
     previous: Option<&Sample>,
     scale: f64,
+    paths: bool,
 ) -> Result<HashMap<i32, Counters>, &'static str> {
-    let mut all = HashMap::new();
+    let mut all = HashMap::with_capacity(previous.map_or(0, |s| s.processes.len()));
     let mut needed = Vec::new();
     if let Some(old) = previous
         && let Some(ids) = process_ids()
@@ -417,29 +433,32 @@ fn processes(
     } else {
         command.args(["-ww", "-p", &needed.join(",")]);
     }
+    // Asking ps for launch paths roughly doubles the cost of a PID-only snapshot.
+    let name = if paths { "comm=" } else { "ucomm=" };
     let list = command
         .env("LC_ALL", "C")
-        .args(["-o", "pid=,ppid=,rss=,time=,comm="])
+        .args(["-o", "pid=,ppid=,rss=,time=", "-o", name])
         .output();
-    match list {
-        Ok(output) if output.status.success() => {
-            let known = all.len();
-            all.extend(
-                String::from_utf8_lossy(&output.stdout)
-                    .lines()
-                    .filter_map(|s| read_process(s, scale, previous)),
-            );
-            if all.len() > known {
-                return Ok(all);
+    if let Ok(output) = list
+        && output.status.success()
+    {
+        let known = all.len();
+        for line in String::from_utf8_lossy(&output.stdout).lines() {
+            if let Some((pid, p)) = read_process(line, scale, previous) {
+                all.insert(pid, p);
             }
         }
-        _ if needed.is_empty() => return Err("Cannot read running processes"),
-        _ => {}
+        if all.len() > known {
+            return Ok(all);
+        }
+        if needed.is_empty() {
+            return Err("No process readings returned");
+        }
     }
     if needed.is_empty() {
-        Err("No process readings returned")
+        Err("Cannot read running processes")
     } else {
-        processes(None, scale)
+        processes(None, scale, paths)
     }
 }
 
@@ -457,6 +476,9 @@ fn is_app(key: &str) -> bool {
 }
 
 fn owner<'a>(p: &'a Counters, all: &'a HashMap<i32, Counters>) -> &'a str {
+    if p.remote_user.is_some() {
+        return &p.path;
+    }
     let mut current = p;
     // Prefer the outer bundle, then follow the launch tree for unbundled tools.
     for _ in 0..all.len() {
@@ -493,9 +515,7 @@ impl Sample {
         if summary {
             return Self::system(true);
         }
-        let mut sample = Self::system(false)?;
-        sample.read_processes(previous, true)?;
-        Ok(sample)
+        Self::system(false)?.read_processes(previous, true, true)
     }
 
     // A project snapshot needs working directories and footprints, not launch paths.
@@ -503,53 +523,37 @@ impl Sample {
     pub fn project_memory() -> Option<Report> {
         let mut report = Self::system(true).ok()?.report(None);
         let mut projects = HashMap::new();
-        let mut groups = HashMap::new();
         for pid in process_ids()? {
             if pid <= 0 || pid == std::process::id() as i32 {
                 continue;
             }
-            let Some(root) = project(pid, &mut projects) else {
+            let Some(group) = project(pid, &mut projects, &mut report.groups) else {
                 continue;
             };
             let usage = Usage {
                 memory: rusage(pid)?.ri_phys_footprint,
                 ..Usage::default()
             };
-            add_project(
-                &mut groups,
-                root.clone(),
-                Process {
-                    pid,
-                    path: root,
-                    usage,
-                },
-            );
+            group.add(pid, group.key.clone(), usage);
             report.count += 1;
         }
-        report.groups.extend(groups.into_values());
         Some(report)
     }
 
-    pub fn cli_top(
-        previous: Option<&Self>,
-        rows_only: bool,
-        network: bool,
-    ) -> Result<Self, &'static str> {
-        let mut sample = Self::system(rows_only)?;
-        sample.read_processes(previous, network)?;
-        // Omit this observer only. A separately running Raster desktop app is real usage.
-        sample.processes.remove(&(std::process::id() as i32));
-        Ok(sample)
+    pub fn omit_observer(&mut self) {
+        self.processes.remove(&(std::process::id() as i32));
     }
 
-    fn read_processes(
-        &mut self,
+    pub fn read_processes(
+        mut self,
         previous: Option<&Self>,
         network: bool,
-    ) -> Result<(), &'static str> {
+        paths: bool,
+    ) -> Result<Self, &'static str> {
         self.processes = processes(
             previous.filter(|s| !s.processes.is_empty()),
             self.machine.seconds_per_tick,
+            paths,
         )?;
         if network && let Some(traffic) = nettop() {
             self.network_ok = true;
@@ -557,15 +561,16 @@ impl Sample {
                 p.network = Some(traffic.get(pid).copied().unwrap_or_default());
             }
         }
-        Ok(())
+        Ok(self)
     }
 
     pub fn remote(data: &[u8]) -> Option<Self> {
         // Process tuples keep the once-a-second SSH stream compact.
         #[derive(serde::Deserialize)]
-        struct Row(i32, String, u64, f64, u64, Option<Pair>, bool);
+        struct Name<'a>(#[serde(borrow)] Cow<'a, str>);
+        type Row<'a> = (i32, Name<'a>, u64, f64, u64, Option<Pair>, bool);
         #[derive(serde::Deserialize)]
-        struct Snapshot {
+        struct Snapshot<'a> {
             uptime: f64,
             cores: i32,
             ram: u64,
@@ -575,7 +580,8 @@ impl Sample {
             cpu: Pair,
             disk: Option<Pair>,
             network: Option<Pair>,
-            processes: Vec<Row>,
+            #[serde(borrow)]
+            processes: Vec<Row<'a>>,
         }
         let s: Snapshot = serde_json::from_slice(data).ok()?;
         if s.cores < 1 || s.ram == 0 || s.used > s.ram || s.uptime < 0. {
@@ -603,7 +609,7 @@ impl Sample {
             chip: [0; 96],
         };
         let mut processes = HashMap::with_capacity(s.processes.len());
-        for Row(pid, name, start, cpu_seconds, memory, disk, user) in s.processes {
+        for (pid, Name(name), start, cpu_seconds, memory, disk, user) in s.processes {
             if pid < 1
                 || cpu_seconds < 0.
                 || name.is_empty()
@@ -623,7 +629,7 @@ impl Sample {
                 memory,
                 disk,
                 parent: 0,
-                executable: String::new(),
+                executable: None,
                 coalition: None,
                 network: None,
             };
@@ -670,10 +676,11 @@ impl Sample {
         }
         // XPC and WebKit helpers can be launched by launchd outside their app bundle.
         // Ambiguous coalitions are never used to pick a winner.
-        let mut apps = HashMap::new();
-        if by == GroupBy::App {
+        let apps = LazyCell::new(|| {
+            let mut apps = HashMap::new();
             for p in self.processes.values() {
-                if let (Some(id), Some(key)) = (p.coalition, bundle(&p.path).filter(|k| is_app(k)))
+                if let Some(id) = p.coalition
+                    && let Some(key) = bundle(&p.path).filter(|k| is_app(k))
                 {
                     let candidate = apps.entry(id).or_insert(Some(key));
                     if *candidate != Some(key) {
@@ -681,12 +688,41 @@ impl Sample {
                     }
                 }
             }
-        }
+            apps
+        });
         let mut groups = Vec::new();
+        if by == GroupBy::Process {
+            groups.reserve(self.processes.len());
+        }
         let mut projects = HashMap::new();
-        let mut by_project = HashMap::new();
         let mut by_app = HashMap::new();
         for (&pid, p) in &self.processes {
+            let group = match by {
+                GroupBy::Process => {
+                    groups.push_mut(Group::new(format!("{pid}:{}", p.start).into(), false))
+                }
+                GroupBy::Project => {
+                    let Some(group) = project(pid, &mut projects, &mut groups) else {
+                        continue;
+                    };
+                    group
+                }
+                GroupBy::App => {
+                    let mut key = owner(p, &self.processes);
+                    if let Some(id) = p.coalition
+                        && !is_app(key)
+                        && let Some(Some(app)) = apps.get(&id)
+                    {
+                        key = app;
+                    }
+                    let index = by_app.entry(key).or_insert_with(|| {
+                        let app = p.remote_user.unwrap_or_else(|| is_app(key));
+                        groups.push(Group::new(shared_path(key, Some(&p.path)), app));
+                        groups.len() - 1
+                    });
+                    &mut groups[*index]
+                }
+            };
             let mut usage = Usage {
                 memory: p.memory,
                 resident_only: p.remote_user.is_none() && p.disk.is_none(),
@@ -712,52 +748,8 @@ impl Sample {
                     }
                 }
             }
-            let member = Process {
-                path: p.path.clone(),
-                pid,
-                usage,
-            };
-            let group = match by {
-                GroupBy::Process => {
-                    groups.push(Group {
-                        key: format!("{pid}:{}", p.start).into(),
-                        app: false,
-                        usage,
-                        members: vec![member],
-                    });
-                    continue;
-                }
-                GroupBy::Project => {
-                    let Some(root) = project(pid, &mut projects) else {
-                        continue;
-                    };
-                    add_project(&mut by_project, root, member);
-                    continue;
-                }
-                GroupBy::App => {
-                    let mut key = owner(p, &self.processes);
-                    if !is_app(key)
-                        && let Some(Some(app)) = p.coalition.and_then(|id| apps.get(&id))
-                    {
-                        key = app;
-                    }
-                    by_app.entry(key).or_insert_with(|| Group {
-                        key: if key == p.path.as_ref() {
-                            p.path.clone()
-                        } else {
-                            key.into()
-                        },
-                        app: p.remote_user.unwrap_or_else(|| is_app(key)),
-                        usage: Usage::default(),
-                        members: Vec::with_capacity(1),
-                    })
-                }
-            };
-            group.usage.add(usage);
-            group.members.push(member);
+            group.add(pid, p.path.clone(), usage);
         }
-        groups.extend(by_app.into_values());
-        groups.extend(by_project.into_values());
         Report {
             timestamp: self.timestamp,
             previous_tick: prev.map(|s| s.machine.uptime()),
@@ -765,7 +757,7 @@ impl Sample {
             system,
             groups,
             count: self.processes.len(),
-            network_ok: self.network_ok,
+            network_ok: self.network_ok && previous.is_none_or(|old| old.network_ok),
         }
     }
 }
@@ -809,6 +801,9 @@ mod tests {
         assert_eq!(group.usage.disk, Some([100, 5]));
         assert_eq!(group.usage.network, None);
         assert!(first.report(Some(&second)).system.cpu.is_none());
+        frame["processes"][0][1] = "quoted\\tool".into();
+        let escaped = parse(&frame).unwrap();
+        assert_eq!(escaped.processes[&2].path.as_ref(), "user/quoted\\tool");
         frame["processes"][0][1] = "/Applications/Bad.app".into();
         assert!(parse(&frame).is_none());
         frame["processes"] = serde_json::json!([]);
@@ -834,7 +829,7 @@ mod tests {
             remote_user: None,
             parent,
             path: path.into(),
-            executable: path.to_owned(),
+            executable: Some(path.into()),
             coalition: None,
             start: 42,
             memory: 2000,
@@ -928,21 +923,20 @@ mod tests {
     #[test]
     fn refresh_rejects_reused_pids_and_changed_executables() {
         let pid = std::process::id() as i32;
-        let mut old = native_counters(
-            pid,
-            1,
-            "launch path".into(),
-            executable(pid),
-            rusage(pid).unwrap(),
-            1.,
-        );
+        let line = format!("{pid} 1 0 0:00 /launch path");
+        let (_, mut old) = read_process(&line, 1., None).unwrap();
         let current = refresh(pid, &old, 1.).unwrap();
         assert!(Arc::ptr_eq(&current.path, &old.path));
+        assert_eq!(current.path.as_ref(), "/launch path");
+        assert!(Arc::ptr_eq(
+            current.executable.as_ref().unwrap(),
+            old.executable.as_ref().unwrap()
+        ));
         assert_eq!(current.parent, unsafe { libc::getppid() });
         old.start += 1;
         assert!(refresh(pid, &old, 1.).is_none());
         old.start -= 1;
-        old.executable.push_str(".previous");
+        old.executable = Some("previous executable".into());
         assert!(refresh(pid, &old, 1.).is_none());
     }
 

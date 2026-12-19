@@ -15,19 +15,15 @@ static size_t request(char *buf, size_t capacity, char **args) {
         cmd = *args++;
         if (strcmp(cmd, "top") && strcmp(cmd, "status")) return 0;
     }
+    // Unix arguments cannot contain NUL. Send them verbatim, including empty strings.
     size_t used = 0;
     for (const char *arg = cmd; arg; arg = *args++) {
-        if (!strcmp(arg, "--fresh") || !strcmp(arg, "--since") ||
-            !strcmp(arg, "--help") || !strcmp(arg, "--version")) return 0;
-        // Leave strings needing JSON escaping to serde in the full executable.
-        for (const char *p = arg; *p; p++) {
-            if ((unsigned char)*p < 32 || *p == '"' || *p == '\\') return 0;
-        }
-        int n = snprintf(buf + used, capacity - used, "%c\"%s\"", used ? ',' : '[', arg);
-        if (n < 0 || (size_t)n >= capacity - used) return 0;
+        if (!strcmp(arg, "--fresh") || !strcmp(arg, "--help") || !strcmp(arg, "--version")) return 0;
+        size_t n = strlen(arg) + 1;
+        if (n > capacity - used) return 0;
+        memcpy(buf + used, arg, n);
         used += n;
     }
-    buf[used++] = ']';
     return used;
 }
 

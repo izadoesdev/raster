@@ -21,6 +21,6 @@ cc = "1"
 [profile.release]
 strip = "symbols"
 opt-level = "s"
-lto = "thin"
+lto = "fat"
 codegen-units = 1
 panic = "abort"

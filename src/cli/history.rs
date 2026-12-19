@@ -1,4 +1,4 @@
-use super::{Column, Device, Query, Report, Result, Row, Sample, Totals, positive, rank};
+use super::{Column, Device, Query, Report, Result, Row, Sample, Totals, positive};
 use std::{
     collections::{HashMap, VecDeque},
     fs::{self, File},
@@ -48,11 +48,7 @@ struct Log {
 impl Log {
     fn record(&mut self, r: &Report) {
         let now = r.timestamp;
-        if self
-            .latest
-            .as_ref()
-            .is_some_and(|last| last.timestamp > now)
-        {
+        if self.times.back().is_some_and(|&(t, _)| t > now) {
             *self = Self::default();
         }
         let follows = self.latest.as_ref().is_some_and(|last| r.follows(last));
@@ -95,13 +91,13 @@ impl Log {
             .as_ref()
             .filter(|r| (cutoff..=now).contains(&r.timestamp))
             .ok_or(NO_DATA)?;
-        let mut times = self.times.iter().filter(|(t, _)| *t >= cutoff);
-        let &(first, _) = times.next().ok_or(NO_DATA)?;
-        q.peak = times.clone().count() + 1;
+        let start = self.times.partition_point(|&(t, _)| t < cutoff);
+        let first = self.times.get(start).ok_or(NO_DATA)?.0;
+        q.peak = self.times.len() - start;
         let complete = q.peak >= q.since
             && first <= cutoff + 1
             && latest.timestamp >= now - 1
-            && times.all(|&(_, follows)| follows);
+            && self.times.range(start + 1..).all(|&(_, follows)| follows);
         let mut rows = Vec::new();
         for (key, spans) in &self.apps {
             let name = crate::stats::app_name(key);
@@ -115,9 +111,7 @@ impl Log {
                 .take_while(|s| s.last >= cutoff)
                 .filter_map(|s| q.sort.value(s.totals.usage).map(|score| (s, score)))
                 .max_by(|a, b| a.1.total_cmp(&b.1));
-            if let Some((span, score)) = best
-                && q.above.is_none_or(|t| score > t)
-            {
+            if let Some((span, score)) = best {
                 rows.push(Row {
                     key,
                     name,
@@ -128,28 +122,20 @@ impl Log {
                 });
             }
         }
-        rows.sort_unstable_by(|a, b| rank(a.key, a.score.unwrap(), b.key, b.score.unwrap()));
-        q.render(
-            latest,
-            None,
-            &mut rows.into_iter().take(q.limit),
-            Some((first, complete)),
-            out,
-        )
+        q.render(latest, None, rows, Some((first, complete)), out)
     }
 }
 
-type Host = Option<(String, bool)>;
-fn host(device: Option<&Device>) -> Host {
+pub(crate) type Host = Option<(String, bool)>;
+pub(crate) fn host(device: Option<&Device>) -> Host {
     device.map(|d| (d.target.clone(), d.windows))
 }
 
-// Share the dashboard's two samples for rates. Only app totals enter the five-minute log.
+// Only the current report is shared. History keeps app totals without process details.
 #[derive(Clone)]
 struct Reading {
     host: Host,
-    previous: Arc<Sample>,
-    current: Arc<Sample>,
+    report: Arc<Report>,
     summary: bool,
 }
 
@@ -186,45 +172,33 @@ impl Archive {
             .spawn(move || {
                 let _lock = lock;
                 for mut stream in socket.incoming().flatten() {
-                    if check_peer(&stream).is_err() {
+                    if check_peer(&stream, Duration::from_secs(3)).is_err() {
                         continue;
                     }
-                    match reader.reply(&mut stream) {
-                        Ok(data) => {
-                            let _ = stream.write_all(&data);
-                        }
-                        Err(e) => {
-                            let _ = write!(stream, "1{e}");
-                        }
-                    }
+                    let response = reader
+                        .reply(&mut stream)
+                        .unwrap_or_else(|e| format!("1{e}").into_bytes());
+                    let _ = stream.write_all(&response);
                 }
             })?;
         Ok(archive)
     }
 
-    pub(crate) fn record(
-        &self,
-        device: Option<&Device>,
-        report: &Report,
-        previous: Arc<Sample>,
-        current: Arc<Sample>,
-        summary: bool,
-    ) {
+    pub(crate) fn record(&self, device: Option<&Device>, report: Arc<Report>, summary: bool) {
         let mut store = self.0.lock().unwrap();
+        let host = host(device);
+        if !summary {
+            let cutoff = report.timestamp - SECONDS;
+            store
+                .logs
+                .retain(|_, log| log.times.back().is_some_and(|&(t, _)| t >= cutoff));
+            store.logs.entry(host.clone()).or_default().record(&report);
+        }
         store.reading = Some(Reading {
-            host: host(device),
-            previous,
-            current,
+            host,
+            report,
             summary,
         });
-        if !summary {
-            store.logs.retain(|_, l| {
-                l.latest
-                    .as_ref()
-                    .is_some_and(|r| r.timestamp >= report.timestamp - SECONDS)
-            });
-            store.logs.entry(host(device)).or_default().record(report);
-        }
     }
 
     pub(crate) fn clear(&self, forget: Option<&Device>) {
@@ -243,47 +217,37 @@ impl Archive {
         if q.device.is_none() && q.summary_only() && !q.needs(Column::Cpu) {
             return q.write(&Sample::system(true)?.report(None), None, &[], out);
         }
-        let reading = self
-            .0
-            .lock()
-            .unwrap()
-            .reading
-            .clone()
+        let reading = self.0.lock().unwrap().reading.clone();
+        let reading = reading
             .filter(|r| {
                 r.host == host(q.device.as_ref())
                     && (!r.summary || q.summary_only())
-                    && (now - 1..=now).contains(&r.current.timestamp)
+                    && (now - 1..=now).contains(&r.report.timestamp)
             })
             .ok_or("No matching dashboard sample")?;
-        if q.top
-            && q.device.is_none()
-            && q.needs(Column::Network)
-            && !(reading.previous.network_ok && reading.current.network_ok)
-        {
+        if q.top && q.device.is_none() && q.needs(Column::Network) && !reading.report.network_ok {
             return Err("Missing process network counters".into());
         }
-        let report = reading.current.report_by(Some(&reading.previous), q.by);
-        q.write(&report, None, &[], out)
+        q.write(&reading.report, None, &[], out)
     }
 
-    fn reply(&self, stream: &mut UnixStream) -> Result<Vec<u8>> {
-        let mut buf = Vec::new();
-        stream.take(65537).read_to_end(&mut buf)?;
+    fn reply(&self, stream: impl Read) -> Result<Vec<u8>> {
+        let mut buf = String::new();
+        stream.take(65537).read_to_string(&mut buf)?;
         if buf.len() > 65536 {
             return Err("History request too long".into());
         }
-        let args: Vec<String> = serde_json::from_slice(&buf)?;
-        let args: Vec<_> = args.iter().map(String::as_str).collect();
+        let args = buf.strip_suffix('\0').ok_or("Incomplete request")?;
+        let args: Vec<_> = args.split('\0').collect();
+        let [cmd @ ("status" | "top"), flags @ ..] = args.as_slice() else {
+            return Err("Expected status or top".into());
+        };
+        let q = Query::parse(*cmd == "top", flags)?;
         let mut out = vec![b'0'];
         let now = unsafe { libc::time(std::ptr::null_mut()) };
-        if let [cmd @ ("status" | "top"), flags @ ..] = args.as_slice() {
-            let q = Query::parse(*cmd == "top", flags)?;
+        if q.since == 0 {
             self.snapshot(&q, now, &mut out)?;
         } else {
-            let q = Query::parse(true, &args)?;
-            if q.since == 0 {
-                return Err("Expected --since".into());
-            }
             self.0
                 .lock()
                 .unwrap()
@@ -313,38 +277,43 @@ fn path() -> Result<PathBuf> {
         .join("local.raster.monitor.sock"))
 }
 
-fn check_peer(stream: &UnixStream) -> Result<()> {
+fn check_peer(stream: &UnixStream, timeout: Duration) -> Result<()> {
     let (mut uid, mut gid) = (0, 0);
     if unsafe {
         libc::getpeereid(stream.as_raw_fd(), &mut uid, &mut gid) != 0 || uid != libc::geteuid()
     } {
         return Err("Raster history is private to this user".into());
     }
-    let timeout = Some(Duration::from_secs(3));
+    let timeout = Some(timeout);
     stream.set_read_timeout(timeout)?;
     stream.set_write_timeout(timeout)?;
     Ok(())
 }
 
-pub(super) fn request(args: &[&str]) -> Result<Vec<u8>> {
+pub(super) fn request(cmd: &str, args: &[&str]) -> Result<Vec<u8>> {
     let mut stream = UnixStream::connect(path()?)
         .map_err(|_| "Open a CLI-enabled Raster desktop build to read history")?;
-    check_peer(&stream)?;
-    if !args.contains(&"--since") {
-        let timeout = Some(Duration::from_millis(30));
-        stream.set_read_timeout(timeout)?;
-        stream.set_write_timeout(timeout)?;
+    let timeout = if args.contains(&"--since") {
+        Duration::from_secs(3)
+    } else {
+        Duration::from_millis(30)
+    };
+    check_peer(&stream, timeout)?;
+    let mut request = String::from(cmd);
+    for arg in args {
+        request.push('\0');
+        request.push_str(arg);
     }
-    stream.write_all(&serde_json::to_vec(args)?)?;
+    request.push('\0');
+    stream.write_all(request.as_bytes())?;
     stream.shutdown(Shutdown::Write)?;
+    let mut status = [0];
+    stream.read_exact(&mut status)?;
     let mut data = Vec::new();
     stream.read_to_end(&mut data)?;
-    match data.split_first() {
-        Some((b'0', body)) if body.ends_with(b"\n") => {
-            data.remove(0);
-            Ok(data)
-        }
-        Some((b'1', error)) => Err(String::from_utf8_lossy(error).into_owned().into()),
+    match status[0] {
+        b'0' if data.ends_with(b"\n") => Ok(data),
+        b'1' => Err(String::from_utf8_lossy(&data).into_owned().into()),
         _ => Err("Incomplete history response".into()),
     }
 }
@@ -405,11 +374,11 @@ fn snapshots_only_reuse_compatible_readings_from_the_same_device() {
             "processes":[[1,"worker",1,t,300,null,true],[2,"worker",1,0,500,null,true]]});
         let mut s = Sample::remote(frame.to_string().as_bytes()).unwrap();
         s.timestamp = t;
-        Arc::new(s)
+        s
     };
     let (old, new) = (sample(10), sample(11));
-    let report = new.report(Some(&old));
-    let record = |summary| archive.record(Some(&dev), &report, old.clone(), new.clone(), summary);
+    let report = Arc::new(new.report(Some(&old)));
+    let record = |summary| archive.record(Some(&dev), report.clone(), summary);
     let query = |top, now, args: &[&str]| -> Result<Value> {
         let mut out = Vec::new();
         archive.snapshot(&Query::parse(top, args)?, now, &mut out)?;
@@ -423,7 +392,12 @@ fn snapshots_only_reuse_compatible_readings_from_the_same_device() {
     ];
     let system = &["--device", "linux:example", "--fields", "cpu_pct"];
     record(false);
-    let local = query(false, 11, &["--fields", "cores,memory_total_bytes"]).unwrap();
+    let req = b"status\0--fields\0cores,memory_total_bytes\0";
+    assert!(archive.reply(&req[..req.len() - 1]).is_err());
+    assert!(archive.reply(&b"status\0--since\x005s\0"[..]).is_err());
+    let reply = archive.reply(&req[..]).unwrap();
+    assert_eq!(reply[0], b'0');
+    let local: Value = serde_json::from_slice(&reply[1..]).unwrap();
     assert!(local["system"]["memory_total_bytes"].as_u64().unwrap() > 8192);
     assert!(query(false, 11, &["--fresh", "--fields", "cores"]).is_err());
     assert_eq!(
@@ -465,7 +439,7 @@ fn snapshots_only_reuse_compatible_readings_from_the_same_device() {
     assert_eq!(query(false, 11, system).unwrap()["system"]["cpu_pct"], 50.);
     archive.clear(None);
     assert!(query(false, 11, system).is_err());
-    archive.record(None, &report, old.clone(), new.clone(), false);
+    archive.record(None, report.clone(), false);
     assert!(query(true, 11, &["--fields", "name,rx_bps"]).is_err());
     assert!(
         query(

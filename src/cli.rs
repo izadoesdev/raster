@@ -72,43 +72,42 @@ fn execute(args: &[OsString]) -> Result<i32> {
         diff::run(rest, &mut out)?;
     } else if cmd == "devices" && (rest.is_empty() || rest == ["--json"]) {
         let devices = Device::saved();
-        if devices.is_empty() && rest.is_empty() {
+        let os = |d: &Device| if d.windows { "windows" } else { "linux" };
+        if !rest.is_empty() {
+            let rows: Vec<_> = devices
+                .iter()
+                .map(|d| json!({"name": d.target, "os": os(d)}))
+                .collect();
+            writeln!(out, "{}", json!({"devices": rows}))?;
+        } else if devices.is_empty() {
             writeln!(
                 out,
                 "No saved devices. Add one with ⌘⇧D in Raster or use --device linux:HOST or windows:HOST."
             )?;
-        } else if rest.is_empty() {
-            for d in devices {
-                writeln!(
-                    out,
-                    "{}\t{}",
-                    d.target,
-                    if d.windows { "windows" } else { "linux" }
-                )?;
-            }
         } else {
-            let rows: Vec<_> = devices
-                .iter()
-                .map(|d| json!({"name": d.target, "os": if d.windows {"windows"} else {"linux"}}))
-                .collect();
-            writeln!(out, "{}", json!({"devices": rows}))?;
+            for d in devices {
+                writeln!(out, "{}\t{}", d.target, os(&d))?;
+            }
         }
     } else if matches!(cmd, "status" | "top") {
-        let mut args = rest
+        let args = rest
             .iter()
             .map(|s| s.to_str().ok_or("Invalid option encoding"))
             .collect::<std::result::Result<Vec<_>, _>>()?;
-        // The desktop validates the same arguments. On a hit, skip a second
-        // parse and loading the saved devices from macOS preferences.
-        if !args.contains(&"--since") && !args.contains(&"--fresh") {
-            args.insert(0, cmd);
-            if let Ok(data) = history::request(&args) {
-                out.write_all(&data)?;
-                return Ok(0);
-            }
-            args.remove(0);
-        }
         let mut query = Query::parse(cmd == "top", &args)?;
+        if query.since > 0 || query.reusable() {
+            match history::request(cmd, &args) {
+                Ok(data) => {
+                    out.write_all(&data)?;
+                    return Ok(0);
+                }
+                Err(e) if query.since > 0 => return Err(e),
+                _ => {}
+            }
+        }
+        if query.all {
+            return query.overview(Device::saved(), &mut out);
+        }
         if query.project_path() {
             // Resolve relative paths in the caller, never in the dashboard.
             let directory = Path::new(&query.search).canonicalize()?;
@@ -117,20 +116,14 @@ fn execute(args: &[OsString]) -> Result<i32> {
                 .ok_or("No Git project found at this path")?
                 .to_owned();
         }
-        if query.since > 0 {
-            out.write_all(&history::request(&args)?)?;
-        } else if query.all {
-            return query.overview(Device::saved(), &mut out);
-        } else {
-            smol::block_on(query.sample(&mut out))?;
-        }
+        smol::block_on(query.sample(&mut out))?;
     } else {
         return Err("Expected status, top, devices, diff or run".into());
     }
     Ok(0)
 }
 
-#[derive(Clone)]
+#[derive(Clone, Default)]
 struct Query<'a> {
     fields: Vec<&'a str>,
     top: bool,
@@ -187,26 +180,21 @@ fn rank(a: &str, x: f64, b: &str, y: f64) -> std::cmp::Ordering {
 }
 
 fn threshold(text: &str, sort: Column) -> Result<f64> {
-    let mut number = text;
-    let mut factor = 1.;
-    if sort == Column::Cpu {
-        number = text.strip_suffix('%').unwrap_or(text);
+    let (number, factor) = if sort == Column::Cpu {
+        (text.strip_suffix('%').unwrap_or(text), 1.)
     } else {
-        for (suffix, scale) in [
+        [
             ("KiB", 1024.),
             ("MiB", 1048576.),
             ("GiB", 1073741824.),
             ("KB", 1e3),
             ("MB", 1e6),
             ("GB", 1e9),
-        ] {
-            if let Some(n) = text.strip_suffix(suffix) {
-                number = n;
-                factor = scale;
-                break;
-            }
-        }
-    }
+        ]
+        .into_iter()
+        .find_map(|(suffix, scale)| text.strip_suffix(suffix).map(|n| (n, scale)))
+        .unwrap_or((text, 1.))
+    };
     let value = number
         .parse::<f64>()
         .map_err(|_| "Expected a threshold like 20, 512MiB or 2GB")?
@@ -260,21 +248,9 @@ impl<'a> Query<'a> {
     fn parse(top: bool, args: &[&'a str]) -> Result<Self> {
         let mut q = Self {
             top,
-            fields: Vec::new(),
-            json: false,
-            device: None,
-            all: false,
-            fresh: false,
-            since: 0,
             count: Some(1),
-            by: GroupBy::App,
-            sort: Column::Cpu,
             limit: 10,
-            search: String::new(),
-            exact: false,
-            delta: 0,
-            peak: 0,
-            above: None,
+            ..Self::default()
         };
         if args.contains(&"--count") && args.contains(&"--watch") {
             return Err("Use either --count or --watch".into());
@@ -427,13 +403,21 @@ impl<'a> Query<'a> {
                 .any(|field| metric(field) == Some(column))
     }
 
-    fn select(&self, record: &mut Value) {
-        if !self.fields.is_empty() {
-            record
-                .as_object_mut()
-                .unwrap()
-                .retain(|key, _| self.fields.contains(&key.as_str()));
-        }
+    fn record(&self, u: Usage, extra: impl FnOnce(&mut dyn FnMut(&str, Value))) -> Value {
+        let mut record = json!({});
+        let mut put = |key: &str, value| {
+            if self.fields.is_empty() || self.fields.contains(&key) {
+                record[key] = value;
+            }
+        };
+        put("cpu_pct", u.cpu.into());
+        put("memory_bytes", u.memory.into());
+        put("read_bps", u.disk.map(|p| p[0]).into());
+        put("write_bps", u.disk.map(|p| p[1]).into());
+        put("rx_bps", u.network.map(|p| p[0]).into());
+        put("tx_bps", u.network.map(|p| p[1]).into());
+        extra(&mut put);
+        record
     }
 
     fn overview(&self, devices: Vec<Device>, out: &mut dyn Write) -> Result<i32> {
@@ -495,6 +479,10 @@ impl<'a> Query<'a> {
         let mut peaks = Vec::new();
         let mut readings = 0;
         let mut emitted = 0;
+        let paths = mode != Sampling::Once
+            || self.by != GroupBy::Process
+            || !self.search.is_empty()
+            || self.fields.contains(&"name");
         loop {
             if (self.count.is_none() || self.delta > 0 || self.peak > 0) && reader_closed() {
                 return Ok(());
@@ -509,17 +497,26 @@ impl<'a> Query<'a> {
                 session = next;
                 sample
             } else {
-                smol::Timer::at(deadline).await;
-                deadline = Instant::now()
-                    + Duration::from_millis(if rates && previous.is_none() {
-                        400
-                    } else {
-                        1000
-                    });
+                if previous.is_some() {
+                    smol::Timer::at(deadline).await;
+                }
+                let delay = if rates && previous.is_none() {
+                    400
+                } else {
+                    1000
+                };
+                deadline = Instant::now() + Duration::from_millis(delay);
                 // Rates need two full samples at each end. Skip ps, nettop and Git
                 // lookups between them, keeping only the machine clock to detect gaps.
                 if self.top && remaining <= samples_needed {
-                    Sample::cli_top(previous.as_ref(), !self.fields.is_empty(), network)?
+                    let mut sample = Sample::system(!self.fields.is_empty())?.read_processes(
+                        previous.as_ref(),
+                        network,
+                        paths,
+                    )?;
+                    // A separately running desktop app is real usage.
+                    sample.omit_observer();
+                    sample
                 } else {
                     Sample::system(self.top || self.summary_only())?
                 }
@@ -570,9 +567,6 @@ impl<'a> Query<'a> {
     }
 
     fn matches(&self, g: &Group) -> bool {
-        if self.search.is_empty() {
-            return true;
-        }
         if self.by == GroupBy::Project && self.search.contains('/') {
             return if self.exact {
                 g.key.as_ref() == self.search
@@ -586,6 +580,9 @@ impl<'a> Query<'a> {
     fn matches_name(&self, name: &str) -> bool {
         if self.search.is_empty() {
             return true;
+        }
+        if self.exact && name.is_ascii() {
+            return name.eq_ignore_ascii_case(&self.search);
         }
         let name = name.to_lowercase();
         if self.exact {
@@ -630,78 +627,116 @@ impl<'a> Query<'a> {
         }
     }
 
-    fn write(
+    fn write<'g>(
         &self,
-        r: &Report,
+        r: &'g Report,
         before: Option<&Report>,
-        peaks: &[Peak],
+        peaks: &'g [Peak],
         out: &mut dyn Write,
     ) -> Result<()> {
-        let old: HashMap<_, _> = before
-            .into_iter()
-            .flat_map(|r| &r.groups)
-            .map(|g| (&g.key, g))
-            .collect();
-        let mut rows: Vec<_> = peaks
-            .iter()
-            .map(|p| (&p.group, Some(p.score), p.at))
-            .collect();
-        for g in r.groups.iter().filter(|g| self.matches(g)) {
-            let score = if before.is_some() {
-                let Some(up) = g.increase(old.get(&g.key).copied(), self.sort) else {
-                    continue;
-                };
-                Some(up)
-            } else {
-                self.sort.value(g.usage)
+        if !self.top {
+            return self.render(r, before, Vec::new(), None, out);
+        }
+        let processes = self.by == GroupBy::Process && self.snapshot();
+        let mut rows = Vec::with_capacity(if processes {
+            r.count
+        } else {
+            r.groups.len() + peaks.len()
+        });
+        if processes {
+            // The desktop already measured each member. No need to regroup by PID.
+            for p in r.groups.iter().flat_map(|g| &g.members) {
+                if self.matches_name(p.name()) {
+                    rows.push(Row {
+                        key: "",
+                        name: p.name(),
+                        pid: Some(p.pid),
+                        totals: Totals {
+                            usage: p.usage,
+                            processes: 1,
+                            partial: [false; 4],
+                        },
+                        score: self.sort.value(p.usage),
+                        at: r.timestamp,
+                    });
+                }
+            }
+        } else {
+            let mut add = |g: &'g Group, score, at| {
+                rows.push(Row {
+                    key: &g.key,
+                    name: self.name(g),
+                    pid: (self.by == GroupBy::Process).then(|| g.members[0].pid),
+                    totals: g.into(),
+                    score,
+                    at,
+                })
             };
-            if self.above.is_none_or(|t| score.is_some_and(|x| x > t)) {
-                rows.push((g, score, r.timestamp));
+            if let Some(old) = before {
+                for (g, up) in r.increases(old, self.sort) {
+                    if self.matches(g) {
+                        add(g, Some(up), r.timestamp);
+                    }
+                }
+            } else if self.peak > 0 {
+                for p in peaks {
+                    add(&p.group, Some(p.score), p.at);
+                }
+            } else {
+                for g in r.groups.iter().filter(|g| self.matches(g)) {
+                    add(g, self.sort.value(g.usage), r.timestamp);
+                }
             }
         }
-        rows.sort_unstable_by(|(a, x, _), (b, y, _)| {
-            rank(&a.key, x.unwrap_or(-1.), &b.key, y.unwrap_or(-1.))
-        });
-        rows.truncate(self.limit);
-        if self.count.is_none() && self.above.is_some() && rows.is_empty() {
-            return Ok(());
-        }
-        let mut rows = rows.into_iter().map(|(g, score, at)| Row {
-            key: &g.key,
-            name: self.name(g),
-            pid: (self.by == GroupBy::Process).then(|| g.members[0].pid),
-            totals: g.into(),
-            score,
-            at,
-        });
-        self.render(r, before, &mut rows, None, out)
+        self.render(r, before, rows, None, out)
     }
 
-    fn render<'g>(
+    fn render(
         &self,
         r: &Report,
         before: Option<&Report>,
-        rows: &mut dyn Iterator<Item = Row<'g>>,
+        mut rows: Vec<Row>,
         history: Option<(i64, bool)>,
         out: &mut dyn Write,
     ) -> Result<()> {
+        if let Some(t) = self.above {
+            rows.retain(|r| r.score.is_some_and(|x| x > t));
+            if self.count.is_none() && rows.is_empty() {
+                return Ok(());
+            }
+        }
+        let compare = |a: &Row, b: &Row| {
+            rank(a.key, a.score.unwrap_or(-1.), b.key, b.score.unwrap_or(-1.))
+                .then_with(|| a.pid.cmp(&b.pid))
+        };
+        if rows.len() > self.limit {
+            rows.select_nth_unstable_by(self.limit, compare);
+            rows.truncate(self.limit);
+        }
+        rows.sort_unstable_by(compare);
         let device = self.device.as_ref().map_or("local", |d| d.target.as_str());
         let m = r.machine;
         if self.json {
             let mut frame = json!({"device":device,"timestamp":r.timestamp});
             if !self.top || self.fields.is_empty() {
-                let mut system = metrics(r.system);
-                system["memory_total_bytes"] = m.ram.into();
-                system["swap_bytes"] = (m.swap != u64::MAX).then_some(m.swap).into();
-                system["disk_free_bytes"] = (m.available != u64::MAX).then_some(m.available).into();
-                system["cores"] = m.cores.into();
-                system["gpu_pct"] = (m.gpu >= 0).then_some(m.gpu).into();
-                system["battery_pct"] = (m.battery >= 0).then_some(m.battery).into();
-                system["memory_pressure"] = (m.pressure() != Pressure::Unknown)
-                    .then(|| m.pressure().label())
-                    .into();
-                self.select(&mut system);
-                frame["system"] = system;
+                frame["system"] = self.record(r.system, |put| {
+                    put("memory_total_bytes", m.ram.into());
+                    put("swap_bytes", (m.swap != u64::MAX).then_some(m.swap).into());
+                    put(
+                        "disk_free_bytes",
+                        (m.available != u64::MAX).then_some(m.available).into(),
+                    );
+                    put("cores", m.cores.into());
+                    put("gpu_pct", (m.gpu >= 0).then_some(m.gpu).into());
+                    put("battery_pct", (m.battery >= 0).then_some(m.battery).into());
+                    let pressure = m.pressure();
+                    put(
+                        "memory_pressure",
+                        (pressure != Pressure::Unknown)
+                            .then(|| pressure.label())
+                            .into(),
+                    );
+                });
             }
             if self.top {
                 frame["by"] = match self.by {
@@ -722,24 +757,24 @@ impl<'a> Query<'a> {
                     frame["first_timestamp"] = start.into();
                     frame["complete"] = complete.into();
                 }
-                let mut data = Vec::new();
+                let mut data = Vec::with_capacity(rows.len());
                 for g in rows {
-                    let mut row = metrics(g.totals.usage);
-                    row["name"] = g.name.into();
-                    row["processes"] = g.totals.processes.into();
-                    if let Some(pid) = g.pid {
-                        row["pid"] = pid.into()
-                    }
-                    if self.by == GroupBy::Project {
-                        row["path"] = g.key.into()
-                    }
-                    if before.is_some() {
-                        row["delta"] = g.score.into()
-                    }
-                    if self.peak > 0 {
-                        row["peak_at"] = g.at.into()
-                    }
-                    self.select(&mut row);
+                    let mut row = self.record(g.totals.usage, |put| {
+                        put("name", g.name.into());
+                        put("processes", g.totals.processes.into());
+                        if let Some(pid) = g.pid {
+                            put("pid", pid.into());
+                        }
+                        if self.by == GroupBy::Project {
+                            put("path", g.key.into());
+                        }
+                        if before.is_some() {
+                            put("delta", g.score.into());
+                        }
+                        if self.peak > 0 {
+                            put("peak_at", g.at.into());
+                        }
+                    });
                     let partial: Vec<_> = METRICS
                         .into_iter()
                         .zip(g.totals.partial)
@@ -827,14 +862,6 @@ impl<'a> Query<'a> {
         }
         Ok(())
     }
-}
-
-fn metrics(u: Usage) -> Value {
-    json!({
-        "cpu_pct":u.cpu, "memory_bytes":u.memory,
-        "read_bps":u.disk.map(|p|p[0]), "write_bps":u.disk.map(|p|p[1]),
-        "rx_bps":u.network.map(|p|p[0]), "tx_bps":u.network.map(|p|p[1]),
-    })
 }
 
 #[test]

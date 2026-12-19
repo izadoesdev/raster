@@ -148,7 +148,10 @@ use Failure::{Retry, Stop};
 
 impl Device {
     pub fn monitor(name: &str) -> Result<Self, &'static str> {
-        if let Some(device) = Self::saved().into_iter().find(|d| d.target == name) {
+        // Only valid destinations can be saved. A name like linux:22 still wins.
+        if destination(name).is_some()
+            && let Some(device) = Self::saved().into_iter().find(|d| d.target == name)
+        {
             return Ok(device);
         }
         // Unsaved SSH targets require an explicit platform. Never guess after a typo.
@@ -249,30 +252,26 @@ impl Device {
     }
 
     async fn connect(&self, summary: bool, mode: Sampling) -> Result<Session, Failure> {
+        let mut ssh = self
+            .ssh(false, !self.windows && mode != Sampling::Stream)
+            .ok_or(Stop("Invalid SSH address"))?;
         let powershell;
-        let mut python = String::from("python3 -u -");
-        let (command, source) = if self.windows {
+        let source = if self.windows {
             // PowerShell's stdin parser needs a blank line after the script block.
+            ssh.arg("powershell.exe -NoLogo -NoProfile -NonInteractive -Command -");
             powershell = format!("$summary = ${summary}\n{}\n", include_str!("windows.ps1"));
-            (
-                "powershell.exe -NoLogo -NoProfile -NonInteractive -Command -",
-                powershell.as_str(),
-            )
+            powershell.as_str()
         } else {
-            if summary {
-                python.push_str(" --summary");
-            }
-            python.push_str(match mode {
+            let summary = if summary { " --summary" } else { "" };
+            let mode = match mode {
                 Sampling::Stream => "",
                 Sampling::Once => " --once",
                 Sampling::Rates => " --rates",
-            });
-            (python.as_str(), include_str!("linux.py"))
+            };
+            ssh.arg(format!("python3 -Su -{summary}{mode}"));
+            include_str!("linux.py")
         };
-        let mut child = self
-            .ssh(false, !self.windows && mode != Sampling::Stream)
-            .ok_or(Stop("Invalid SSH address"))?
-            .arg(command)
+        let mut child = ssh
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -322,14 +321,8 @@ impl Device {
 impl Session {
     async fn reason(&mut self) -> Failure {
         let mut bytes = Vec::new();
-        let _ = self
-            .child
-            .stderr
-            .take()
-            .unwrap()
-            .take(8192)
-            .read_to_end(&mut bytes)
-            .await;
+        let stderr = self.child.stderr.take().unwrap();
+        let _ = stderr.take(8192).read_to_end(&mut bytes).await;
         let message = String::from_utf8_lossy(&bytes);
         if message.contains("REMOTE HOST IDENTIFICATION HAS CHANGED") {
             Stop("SSH host key changed. Verify the device")
@@ -422,6 +415,10 @@ mod tests {
 
     #[test]
     fn ssh_target_is_one_destination() {
+        assert_eq!(destination("linux:22"), Some(("linux", Some(22))));
+        let device = Device::monitor("windows:u@host:22").unwrap();
+        assert!(device.windows && device.target == "u@host:22");
+        assert!(Device::monitor("linux:-V").is_err());
         assert_eq!(
             destination("ubuntu@box.local:2222"),
             Some(("ubuntu@box.local", Some(2222)))

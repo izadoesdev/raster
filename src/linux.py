@@ -6,6 +6,7 @@ import time
 TICKS = os.sysconf("SC_CLK_TCK")
 PAGE = os.sysconf("SC_PAGE_SIZE")
 LOGIN_UID = os.getuid()
+ONCE = "--once" in sys.argv
 
 
 def read(path):
@@ -24,17 +25,19 @@ def processes():
                 uid = os.fstat(f.fileno()).st_uid
                 # comm may contain spaces, newlines and closing parentheses.
                 name, _, rest = f.read().partition("(")[2].rpartition(")")
-            fields = rest.split()  # starts at field 3 (state)
+            fields = rest.split(None, 22)  # fields 3 (state) through 24 (RSS)
             cpu = (int(fields[11]) + int(fields[12])) / TICKS
             start = int(fields[19])
             rss = max(0, int(fields[21])) * PAGE
         except (OSError, ValueError, IndexError):
             continue  # Process exited or is hidden by procfs.
-        try:
-            io = dict(line.split() for line in read(path + "/io").splitlines())
-            disk = [int(io["read_bytes:"]), int(io["write_bytes:"])]
-        except (OSError, KeyError, ValueError):
-            disk = None
+        disk = None
+        if not ONCE:
+            try:
+                io = dict(line.split() for line in read(path + "/io").splitlines())
+                disk = [int(io["read_bytes:"]), int(io["write_bytes:"])]
+            except (OSError, KeyError, ValueError):
+                pass
         # Kernel workers use slashes within their names, e.g. kworker/0:1.
         name = " ".join(name.replace("/", "∕").split()) or pid
         # Lima can mirror a Mac login below the usual Linux UID range.
@@ -90,14 +93,14 @@ def sample(summary=False):
     return dict(
         uptime=uptime, cores=os.cpu_count(), ram=mem["MemTotal:"],
         used=mem["MemTotal:"] - mem["MemAvailable:"], swap=swap, free=free,
-        cpu=[sum(ticks) - idle, idle], disk=disk_totals(),
-        network=network_totals(), processes=[] if summary else list(processes()),
+        cpu=[sum(ticks) - idle, idle], disk=None if ONCE else disk_totals(),
+        network=None if ONCE else network_totals(), processes=[] if summary else list(processes()),
     )
 
 
 if __name__ == "__main__":
-    summary = "--summary" in sys.argv[1:]
-    remaining = 1 if "--once" in sys.argv else 2 if "--rates" in sys.argv else None
+    summary = "--summary" in sys.argv
+    remaining = 1 if ONCE else 2 if "--rates" in sys.argv else None
     interval = 0.4 if remaining else 3 if summary else 1
     try:
         while True:
