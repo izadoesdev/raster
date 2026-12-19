@@ -1,4 +1,4 @@
-use std::{env, path::PathBuf, process::Command};
+use std::{env, process::Command};
 
 fn main() {
     for path in [
@@ -17,8 +17,15 @@ fn main() {
     println!("cargo:rustc-link-lib=framework=AppKit");
     println!("cargo:rustc-link-lib=framework=QuartzCore");
 
-    let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
-    let swift = out.ancestors().nth(4).unwrap().join("swift");
+    // Build scripts always live under the host target root, even when `--target` is set.
+    let exe = env::current_exe().unwrap();
+    let target = exe
+        .ancestors()
+        .find(|p| p.file_name().is_some_and(|n| n == "build"))
+        .and_then(|p| p.parent())
+        .and_then(|p| p.parent())
+        .unwrap();
+    let swift = target.join("swift");
     let status = Command::new("swift")
         .args([
             "build",
