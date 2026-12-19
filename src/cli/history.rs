@@ -42,14 +42,14 @@ struct Span {
 #[derive(Default)]
 struct Log {
     apps: HashMap<Arc<str>, VecDeque<Span>>,
-    times: VecDeque<(i64, bool)>,
+    times: VecDeque<(i64, bool, bool)>, // timestamp, follows previous, GPU counters available
     latest: Option<Report>,
 }
 
 impl Log {
     fn record(&mut self, r: &Report) {
         let now = r.timestamp;
-        if self.times.back().is_some_and(|&(t, _)| t > now) {
+        if self.times.back().is_some_and(|&(t, ..)| t > now) {
             *self = Self::default();
         }
         let follows = self.latest.as_ref().is_some_and(|last| r.follows(last));
@@ -57,8 +57,8 @@ impl Log {
             groups: Vec::new(),
             ..*r
         });
-        self.times.push_back((now, follows));
-        while self.times.front().is_some_and(|&(t, _)| t < now - SECONDS) {
+        self.times.push_back((now, follows, r.gpu_ok));
+        while self.times.front().is_some_and(|&(t, ..)| t < now - SECONDS) {
             self.times.pop_front();
         }
         self.apps.retain(|_, spans| {
@@ -92,13 +92,17 @@ impl Log {
             .as_ref()
             .filter(|r| (cutoff..=now).contains(&r.timestamp))
             .ok_or(NO_DATA)?;
-        let start = self.times.partition_point(|&(t, _)| t < cutoff);
+        let start = self.times.partition_point(|&(t, ..)| t < cutoff);
         let first = self.times.get(start).ok_or(NO_DATA)?.0;
         q.peak = self.times.len() - start;
         let complete = q.peak >= q.since
             && first <= cutoff + 1
             && latest.timestamp >= now - 1
-            && self.times.range(start + 1..).all(|&(_, follows)| follows);
+            && self
+                .times
+                .range(start + 1..)
+                .all(|&(_, follows, _)| follows)
+            && (q.sort != Column::Gpu || self.times.range(start..).all(|&(_, _, gpu_ok)| gpu_ok));
         let mut rows = Vec::new();
         for (key, spans) in &self.apps {
             if !q.matches_name(|| crate::stats::app_name(key)) {
@@ -210,7 +214,7 @@ impl Archive {
         let cutoff = report.timestamp - SECONDS;
         store
             .logs
-            .retain(|_, log| log.times.back().is_some_and(|&(t, _)| t >= cutoff));
+            .retain(|_, log| log.times.back().is_some_and(|&(t, ..)| t >= cutoff));
         store.logs.entry(host.clone()).or_default().record(&report);
         store.reading = Some(Reading { host, report });
     }
@@ -468,6 +472,47 @@ fn peaks_expire_and_never_bridge_an_unobserved_interval() {
 }
 
 #[test]
+fn gpu_peaks_skip_gaps_and_recover_coverage() {
+    use serde_json::{Value, json};
+    let mut log = Log::default();
+    let mut previous = None;
+    for (t, gpu) in [(1, None), (2, Some(6.25)), (3, Some(123.75)), (4, Some(5.))] {
+        let raw = json!({"cpu":[t,t], "cores":2, "uptime":t, "ram":8192,"used":4096,
+            "processes":[[1,"worker",1,0,100,null,true]]});
+        let mut sample = Sample::remote(raw.to_string().as_bytes()).unwrap();
+        sample.timestamp = t;
+        let mut report = sample.report(previous.as_ref());
+        report.gpu_ok = gpu.is_some();
+        report.groups[0].usage.gpu = gpu;
+        report.groups[0].members[0].usage.gpu = gpu;
+        log.record(&report);
+        previous = Some(sample);
+    }
+    let query = |since, above| {
+        let args = [
+            "--fields",
+            "name,gpu_pct,peak_at",
+            "--since",
+            since,
+            "--above",
+            above,
+        ];
+        let mut out = Vec::new();
+        log.answer(Query::parse(true, &args).unwrap(), 4, &mut out)
+            .unwrap();
+        serde_json::from_slice::<Value>(&out).unwrap()
+    };
+    assert_eq!(query("3s", "0")["complete"], false);
+    let peak = query("2s", "100%");
+    assert_eq!(peak["complete"], true);
+    assert_eq!(
+        peak["rows"],
+        json!([{"name":"worker","gpu_pct":123.75,"peak_at":3}])
+    );
+    assert_eq!(query("2s", "123.75%")["rows"], json!([]));
+}
+
+#[test]
 fn snapshots_only_reuse_compatible_readings_from_the_same_device() {
     use serde_json::{Value, json};
     let archive = Archive::default();
@@ -518,6 +563,7 @@ fn snapshots_only_reuse_compatible_readings_from_the_same_device() {
         &["--device", "windows:example"],
         &["--device", "linux:other"],
         &["--device", "linux:example", "--fresh"],
+        &["--device", "linux:example", "--sort", "gpu"],
         &["--device", "linux:example", "--count", "2"],
         &["--device", "linux:example", "--peak", "1"],
         &["--device", "linux:example", "--delta", "1"],

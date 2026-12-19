@@ -155,7 +155,7 @@ struct Peak {
 struct Totals {
     usage: Usage,
     processes: usize,
-    partial: [bool; 4],
+    partial: [bool; METRICS.len()],
 }
 
 impl From<&Group> for Totals {
@@ -193,7 +193,7 @@ impl Row<'_> {
                 Totals {
                     usage: p.usage,
                     processes: 1,
-                    partial: [false; 4],
+                    partial: [false; METRICS.len()],
                 },
             ),
         }
@@ -205,7 +205,7 @@ fn rank(a: &str, x: f64, b: &str, y: f64) -> std::cmp::Ordering {
 }
 
 fn threshold(text: &str, sort: Column) -> Result<f64> {
-    let (number, factor) = if sort == Column::Cpu {
+    let (number, factor) = if matches!(sort, Column::Cpu | Column::Gpu) {
         (text.strip_suffix('%').unwrap_or(text), 1.)
     } else {
         [
@@ -249,6 +249,7 @@ fn reader_closed() -> bool {
 fn metric(field: &str) -> Option<Column> {
     match field {
         "cpu_pct" => Some(Column::Cpu),
+        "gpu_pct" => Some(Column::Gpu),
         "memory_bytes" => Some(Column::Memory),
         "read_bps" | "write_bps" => Some(Column::Disk),
         "rx_bps" | "tx_bps" => Some(Column::Network),
@@ -263,7 +264,6 @@ fn system_field(key: &str) -> bool {
             | "swap_bytes"
             | "disk_free_bytes"
             | "cores"
-            | "gpu_pct"
             | "battery_pct"
             | "memory_pressure"
     )
@@ -314,7 +314,7 @@ impl<'a> Query<'a> {
                     q.sort = METRICS
                         .into_iter()
                         .find(|m| m.label().eq_ignore_ascii_case(metric))
-                        .ok_or("--sort expects cpu, memory, disk or network")?;
+                        .ok_or("--sort expects cpu, memory, disk, network or gpu")?;
                 }
                 "--limit" if top => {
                     q.limit = match value()? {
@@ -384,7 +384,10 @@ impl<'a> Query<'a> {
                 return Err("Project grouping requires local working directories".into());
             }
             let d = Device::monitor(name)?;
-            if top && (q.sort == Column::Network || d.windows && q.sort == Column::Disk) {
+            if top && !q.sort.sortable(Some(&d)) {
+                if q.sort == Column::Gpu {
+                    return Err("GPU monitoring is only available on this Mac".into());
+                }
                 return Err(
                     "Only device totals are available for this metric. Use raster status".into(),
                 );
@@ -482,7 +485,8 @@ impl<'a> Query<'a> {
     async fn sample(&self, out: &mut dyn Write) -> Result<()> {
         let disk = self.needs(Column::Disk);
         let network = self.needs(Column::Network);
-        let rates = network || disk || self.needs(Column::Cpu);
+        let gpu = self.top && self.device.is_none() && self.needs(Column::Gpu);
+        let rates = network || disk || gpu || self.needs(Column::Cpu);
         let system = !self.top || self.fields.is_empty();
         let mode = if !self.snapshot() {
             Mode::Stream
@@ -556,6 +560,7 @@ impl<'a> Query<'a> {
                         previous.as_ref(),
                         network,
                         paths,
+                        gpu,
                     )?;
                     // A separately running desktop app is real usage.
                     sample.omit_observer();
@@ -799,6 +804,7 @@ impl<'a> Query<'a> {
                 for g in rows {
                     let (name, totals) = g.details(self);
                     let mut row = self.record(totals.usage, |put| {
+                        put("gpu_pct", totals.usage.gpu.into());
                         put("name", name.into());
                         put("processes", totals.processes.into());
                         if let Some(pid) = g.pid {
@@ -839,14 +845,15 @@ impl<'a> Query<'a> {
             };
             writeln!(
                 out,
-                "{}  {}  CPU {}  RAM {} / {:.1} GiB  Disk {}  Network {}",
+                "{}  {}  CPU {}  RAM {} / {:.1} GiB  Disk {}  Network {}  GPU {}",
                 device,
                 r.timestamp,
                 fmt(Column::Cpu, r.system),
                 fmt(Column::Memory, r.system),
                 m.ram as f64 / crate::GIB,
                 fmt(Column::Disk, r.system),
-                fmt(Column::Network, r.system)
+                fmt(Column::Network, r.system),
+                fmt(Column::Gpu, r.system)
             )?;
             if self.top {
                 if let Some((start, complete)) = history {
@@ -878,8 +885,8 @@ impl<'a> Query<'a> {
                 };
                 writeln!(
                     out,
-                    "{prefix}{id:>6} {:>7} {:>10} {:>12} {:>12}  NAME",
-                    "CPU", "MEMORY", "DISK", "NETWORK"
+                    "{prefix}{id:>6} {:>7} {:>10} {:>12} {:>12} {:>7}  NAME",
+                    "CPU", "MEMORY", "DISK", "NETWORK", "GPU"
                 )?;
                 for g in rows {
                     let (name, totals) = g.details(self);
@@ -891,11 +898,11 @@ impl<'a> Query<'a> {
                         let time = crate::local_time(g.at).unwrap_or_else(|| g.at.to_string());
                         write!(out, "{time:>8} ")?;
                     }
-                    let [cpu, mem, disk, net] = METRICS.map(|c| fmt(c, totals.usage));
+                    let [cpu, mem, disk, net, gpu] = METRICS.map(|c| fmt(c, totals.usage));
                     let name = name.replace(char::is_control, "?");
                     writeln!(
                         out,
-                        "{id:>6} {cpu:>7} {mem:>10} {disk:>12} {net:>12}  {name}"
+                        "{id:>6} {cpu:>7} {mem:>10} {disk:>12} {net:>12} {gpu:>7}  {name}"
                     )?;
                 }
             }

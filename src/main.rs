@@ -57,9 +57,16 @@ enum Column {
     Memory,
     Disk,
     Network,
+    Gpu,
 }
 
-const METRICS: [Column; 4] = [Column::Cpu, Column::Memory, Column::Disk, Column::Network];
+const METRICS: [Column; 5] = [
+    Column::Cpu,
+    Column::Memory,
+    Column::Disk,
+    Column::Network,
+    Column::Gpu,
+];
 
 #[derive(Clone)]
 struct ChartDrag {
@@ -86,6 +93,12 @@ fn speed_text(n: u64) -> String {
 }
 
 impl Column {
+    fn sortable(self, device: Option<&remote::Device>) -> bool {
+        device.is_none_or(|d| {
+            !matches!(self, Self::Network | Self::Gpu) && !(d.windows && self == Self::Disk)
+        })
+    }
+
     fn label(self) -> &'static str {
         match self {
             Self::Name => "Name",
@@ -93,6 +106,7 @@ impl Column {
             Self::Memory => "Memory",
             Self::Disk => "Disk",
             Self::Network => "Network",
+            Self::Gpu => "GPU",
         }
     }
     fn color(self) -> u32 {
@@ -102,6 +116,7 @@ impl Column {
             Self::Memory => 0xbda2ff,
             Self::Disk => 0xffac6d,
             Self::Network => GREEN,
+            Self::Gpu => 0xff8eac,
         }
     }
     fn symbol(self) -> &'static str {
@@ -110,6 +125,7 @@ impl Column {
             Self::Memory => "memorychip",
             Self::Disk => "internaldrive",
             Self::Network => "arrow.up.arrow.down",
+            Self::Gpu => "cube",
             Self::Name => "square.grid.2x2",
         }
     }
@@ -117,6 +133,7 @@ impl Column {
         match self {
             Self::Name => None,
             Self::Cpu => u.cpu,
+            Self::Gpu => u.gpu,
             Self::Memory => Some(u.memory as f64),
             Self::Disk => u.disk.map(|[a, b]| a as f64 + b as f64),
             Self::Network => u.network.map(|[a, b]| a as f64 + b as f64),
@@ -132,8 +149,9 @@ impl Column {
 
     fn format_value(self, v: f64, card: bool) -> (String, &'static str) {
         match self {
-            Self::Cpu if !card && v > 0.0 && v < 0.05 => ("<0.1".into(), "%"),
-            Self::Cpu => (format!("{v:.1}"), "%"),
+            Self::Gpu if card => (format!("{v:.0}"), "%"),
+            Self::Cpu | Self::Gpu if !card && v > 0.0 && v < 0.05 => ("<0.1".into(), "%"),
+            Self::Cpu | Self::Gpu => (format!("{v:.1}"), "%"),
             Self::Memory if card => (format!("{:.1}", v / GIB), "GB"),
             Self::Memory if v >= GIB => (format!("{:.2}", v / GIB), "GB"),
             Self::Memory if v >= 1_048_576. => (format!("{:.0}", v / 1_048_576.), "MB"),
@@ -158,6 +176,10 @@ impl Column {
         match self {
             Self::Name => "Expand an app to see its processes".into(),
             Self::Cpu => "Share of total CPU capacity across all cores".into(),
+            Self::Gpu if u.gpu.is_none() => "GPU time unavailable".into(),
+            Self::Gpu => {
+                "GPU time as a percentage of elapsed time\nOverlapping work can exceed 100%".into()
+            }
             Self::Memory if u.resident_only => {
                 "Includes resident memory for protected processes".into()
             }
@@ -222,7 +244,7 @@ impl Render for Tip {
         let text = raster.detail(self.1);
         // The native chart layers sit above GPUI. Keep their help below the plots.
         let clearance = if matches!(self.1, Detail::Chart(_)) {
-            let bottom = raster.plots.last().unwrap().bounds.get().bottom();
+            let bottom = raster.plots().last().unwrap().bounds.get().bottom();
             (bottom + px(5.) - window.mouse_position().y).max(px(0.))
         } else {
             px(0.)
@@ -313,6 +335,7 @@ impl History {
         }
         if metric.value(current.system).is_none()
             || (metric == Column::Network && !(current.network_ok && before.network_ok))
+            || (metric == Column::Gpu && !(current.gpu_ok && before.gpu_ok))
         {
             return Err("App readings unavailable");
         }
@@ -435,7 +458,7 @@ struct Raster {
     focus: FocusHandle,
     font: Font,
     icons: Icons,
-    plots: [ChartDrag; 4],
+    plots: [ChartDrag; METRICS.len()],
     motion: bool,
     error: Option<&'static str>,
     history: History,
@@ -458,9 +481,11 @@ struct Raster {
 
 impl Raster {
     fn sortable(&self, column: Column) -> bool {
-        self.device
-            .as_ref()
-            .is_none_or(|d| column != Column::Network && !(d.windows && column == Column::Disk))
+        column.sortable(self.device.as_ref())
+    }
+
+    fn plots(&self) -> &[ChartDrag] {
+        &self.plots[..METRICS.len() - usize::from(self.device.is_some())]
     }
 
     fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
@@ -527,6 +552,10 @@ impl Raster {
                         d.on_switch != remote::OnSwitch::Monitor && d.open_terminal()
                     });
                     v.device = device;
+                    if v.device.is_some() && current.is_none() {
+                        // The native layers outlive their GPUI card.
+                        unsafe { graphics::raster_clear_plot(Column::Gpu as u32 - 1) };
+                    }
                     if same_host {
                         v.searching = false;
                         v.rebuild(false);
@@ -755,7 +784,14 @@ impl Raster {
             (_, None) if self.device.is_some() => "Connecting over SSH…".into(),
             (_, None) => "Reading system usage…".into(),
             (Detail::Chart(m), Some(r)) => {
-                let meaning = if m == Column::Memory && self.device.is_some() {
+                let meaning = if m == Column::Gpu {
+                    match (r.system.gpu, r.gpu_ok) {
+                        (None, _) => "GPU utilization unavailable",
+                        (_, false) => "GPU utilization · App GPU time unavailable",
+                        _ => "Device utilization · Rows show GPU time",
+                    }
+                    .into()
+                } else if m == Column::Memory && self.device.is_some() {
                     "Physical memory in use".into()
                 } else if m == Column::Memory {
                     match r.machine.pressure() {
@@ -768,7 +804,7 @@ impl Raster {
                 } else {
                     m.detail(r.system)
                 };
-                let hint = if self.sortable(m) {
+                let hint = if self.sortable(m) && (m != Column::Gpu || r.gpu_ok) {
                     "Click to compare apps · Drag to rewind"
                 } else {
                     "Device total only · Drag to rewind"
@@ -1153,7 +1189,7 @@ impl Raster {
                 }
                 "backspace" if k.modifiers == Modifiers::command() => self.query.clear(),
                 "0" => return self.order(Column::Name, cx),
-                "1" | "2" | "3" | "4" => {
+                "1" | "2" | "3" | "4" | "5" => {
                     let metric = METRICS[k.key.as_bytes()[0] as usize - b'1' as usize];
                     if k.modifiers.alt && !k.modifiers.shift && !k.modifiers.control {
                         return self.inspect_peak(metric, cx);
@@ -1435,7 +1471,7 @@ impl Raster {
         }
         let max = match metric {
             Column::Memory => report.map_or(1., |r| r.machine.ram as f32),
-            Column::Cpu => (peak * 1.15).clamp(30., 100.),
+            Column::Cpu | Column::Gpu => (peak * 1.15).clamp(30., 100.),
             _ => (peak * 1.1).max(1.),
         };
         for sample in &mut samples {
@@ -1471,6 +1507,9 @@ impl Raster {
             .items_start()
             .flex_1()
             .min_w_0()
+            .when(metric == Column::Memory && self.device.is_none(), |d| {
+                d.min_w(px(156.))
+            })
             .h(px(if compact { 86. } else { 112. }))
             .id(("card", metric as usize))
             .rounded(px(6.))
@@ -1545,6 +1584,8 @@ impl Raster {
     fn cards(&self, compact: bool, cx: &mut Context<Self>) -> Div {
         let gap = if compact { 7. } else { 9. };
         let slots = self.history.slots();
+        let plots = self.plots();
+        let (first, second) = plots.split_at(if compact { 2 } else { plots.len() });
         let selected = self
             .history
             .selected
@@ -1556,13 +1597,18 @@ impl Raster {
             .gap(px(gap))
             .px(px(if compact { 10. } else { 14. }))
             .flex_none()
-            .children(self.plots.chunks(if compact { 2 } else { 4 }).map(|chunk| {
-                line().gap(px(gap)).children(
-                    chunk
-                        .iter()
-                        .map(|d| self.card(d.clone(), &slots, selected, compact, cx)),
-                )
-            }))
+            .children(
+                [first, second]
+                    .into_iter()
+                    .filter(|chunk| !chunk.is_empty())
+                    .map(|chunk| {
+                        line().gap(px(gap)).children(
+                            chunk
+                                .iter()
+                                .map(|d| self.card(d.clone(), &slots, selected, compact, cx)),
+                        )
+                    }),
+            )
     }
 
     fn changes(&self, point: &Inspection, width: f32) -> Div {
@@ -1599,7 +1645,11 @@ impl Raster {
         };
         for (name, change) in changes.groups.iter().take(limit) {
             let (number, unit) = metric.format_value(*change, false);
-            let unit = if metric == Column::Cpu { "pts" } else { unit };
+            let unit = if matches!(metric, Column::Cpu | Column::Gpu) {
+                "pts"
+            } else {
+                unit
+            };
             let sign = if number.starts_with('<') { "" } else { "+" };
             let delta = format!("{sign}{number} {unit}");
             write!(spoken, ", {name} {delta}").unwrap();
@@ -1885,7 +1935,12 @@ impl Raster {
             |p| ElementId::from(("pid", p.pid as usize)),
         );
         let animate = self.motion && window.is_window_active() && self.history.selected.is_none();
-        let has_meter = child.is_none() && width >= 108. && self.peak > 0.;
+        let value_width = match self.sort {
+            Column::Cpu | Column::Gpu => 55.,
+            Column::Memory => 60.,
+            _ => 69.,
+        };
+        let has_meter = child.is_none() && width >= value_width + 47. && self.peak > 0.;
         let (shift, level) = window.with_id(id.clone(), |window| {
             let shift = graphics::rank_offset(window, index, animate);
             let level = if has_meter {
@@ -2044,7 +2099,7 @@ impl Raster {
                     .child(
                         div()
                             .text_right()
-                            .when(active && has_meter, |d| d.w(px(69.)))
+                            .when(active && has_meter, |d| d.w(px(value_width)))
                             .child(text),
                     )
             }))
@@ -2088,9 +2143,6 @@ impl Raster {
                     format!("{count} apps   ·   {} processes", r.count)
                 };
                 let mut details = Vec::new();
-                if m.gpu >= 0 {
-                    details.push(format!("GPU  {}%", m.gpu));
-                }
                 if m.swap < u64::MAX {
                     details.push(format!("Swap  {:.1} GB", m.swap as f64 / GIB));
                 }
@@ -2182,6 +2234,8 @@ impl Render for Raster {
             }
         } else if self.sort == Column::Network {
             &[Column::Memory, Column::Network]
+        } else if self.sort == Column::Gpu {
+            &[Column::Memory, Column::Gpu]
         } else if self.sort == Column::Disk {
             &[Column::Memory, Column::Disk]
         } else {
@@ -2189,6 +2243,8 @@ impl Render for Raster {
         };
         let width = if compact {
             (w * 0.215).clamp(80., 110.)
+        } else if self.device.is_none() {
+            (w * 0.14).clamp(95., 175.)
         } else {
             (w * 0.153).clamp(105., 175.)
         };
@@ -2362,7 +2418,7 @@ fn main() {
             }
         })
         .detach();
-        let bounds = Bounds::centered(None, size(px(772.), px(604.)), cx);
+        let bounds = Bounds::centered(None, size(px(844.), px(604.)), cx);
         cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
@@ -2633,6 +2689,29 @@ mod tests {
     }
 
     #[test]
+    fn gpu_peak_uses_device_load_and_compares_measured_app_time() {
+        let mut history = History::default();
+        for (t, load, time) in [(2, 10., Some(2.)), (3, 82., Some(14.5)), (4, 45., None)] {
+            let mut r = reading(t, 100).report(Some(&reading(t - 1, 100)));
+            r.system.gpu = Some(load);
+            r.gpu_ok = time.is_some();
+            let app = r.groups.iter_mut().find(|g| g.name() == "shell").unwrap();
+            app.usage.gpu = time;
+            app.members[0].usage.gpu = time;
+            history.record(r.into());
+        }
+        assert_eq!(history.peak(Column::Gpu), Some(1));
+        assert_eq!(
+            history.increases(1, Column::Gpu).unwrap().groups,
+            [("shell".into(), 12.5)]
+        );
+        assert_eq!(
+            history.increases(2, Column::Gpu).err(),
+            Some("App readings unavailable")
+        );
+    }
+
+    #[test]
     fn peak_finds_the_start_of_a_spike_and_skips_missing_readings() {
         let mut history = History::default();
         assert_eq!(history.peak(Column::Cpu), None);
@@ -2695,6 +2774,7 @@ mod tests {
                 groups: vec![],
                 count: 0,
                 network_ok: true,
+                gpu_ok: false,
             })
         };
         let minute = HISTORY as i64;

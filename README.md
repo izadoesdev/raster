@@ -1,6 +1,6 @@
 # Raster
 
-Raster is a native macOS resource monitor built with Rust and [GPUI](https://www.gpui.rs/). It groups processes by app and shows CPU, memory, disk and network usage. You can also monitor Linux and Windows devices over SSH and open a terminal below the charts.
+Raster is a native macOS resource monitor built with Rust and [GPUI](https://www.gpui.rs/). It groups processes by app and shows CPU, memory, disk, network and GPU usage. You can also monitor Linux and Windows devices over SSH and open a terminal below the charts.
 
 ## Install
 
@@ -109,7 +109,7 @@ Press **⌘/** for the shortcut guide. Search with **⌘F**, press **Return** to
 | Request a clean exit | ⌘T |
 | Kill immediately after confirmation | ⌘Delete |
 
-Use **⌘↑** or **⌘↓** to jump to the first or last row. Hold Shift to extend a selection. **←** and **→** collapse and expand groups without changing which processes are selected. **Tab** and **Shift-Tab** cycle filters. **⌘0** sorts by name and **⌘1–4** sort by CPU, memory, disk and network.
+Use **⌘↑** or **⌘↓** to jump to the first or last row. Hold Shift to extend a selection. **←** and **→** collapse and expand groups without changing which processes are selected. **Tab** and **Shift-Tab** cycle filters. **⌘0** sorts by name and **⌘1–5** sort by CPU, memory, disk, network and GPU.
 
 While editing the search, **⌘C** copies selected text and **⌘Delete** clears the query. Shortcuts for process actions leave the remote terminal alone.
 
@@ -121,7 +121,15 @@ Controls require a live local reading and a process that macOS lets you control.
 
 Click a graph to see which apps increased their usage most over the preceding 10 seconds, or less when fewer samples are available. Drag through history or use the arrow keys. Click **Live** to return. Click a card heading to sort the process list.
 
-**Option-click** a chart to jump to its highest reading. **⌥⌘1–4** jump to the CPU, memory, disk and network peaks. If several readings tie, Raster selects the first so you can see the rise.
+**Option-click** a chart to jump to its highest reading. **⌥⌘1–5** jump to the CPU, memory, disk, network and GPU peaks. If several readings tie, Raster selects the first so you can see the rise.
+
+On Apple silicon, **⌘5** ranks apps by GPU time. **⌥⌘5** jumps to the busiest GPU reading. Expand an app to see which helper did the work, or check recent peaks from the terminal.
+
+```sh
+raster top --since 1m --fields name,gpu_pct,peak_at --limit 5
+```
+
+The chart shows device utilization. Rows show how much GPU time the driver recorded during each interval. For example, 250 ms in one second is 25%. Work can overlap, so row totals can differ from the chart. Raster reads the driver's undocumented `AppUsage` counters without administrator access. A dash means no reading is available. Short-lived GPU clients can disappear between samples. GPU monitoring is local only.
 
 Raster keeps recording the selected device once a second when you minimize the dashboard (**⌘M**), hide Raster (**⌘H**) or close the window (**⌘W**). Click the menu bar reading to bring it back. **⌘/** restores Keyboard Shortcuts.
 

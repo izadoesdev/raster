@@ -49,8 +49,10 @@ static void hardware(Machine *m) {
 
     io_object_t gpu = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("IOAccelerator"));
     if (gpu) {
-        NSNumber *value = properties(gpu, @"PerformanceStatistics")[@"Device Utilization %"];
-        if (value) m->gpu = value.intValue;
+        NSDictionary *stats = properties(gpu, @"PerformanceStatistics");
+        NSNumber *value = [stats isKindOfClass:NSDictionary.class] ? stats[@"Device Utilization %"] : nil;
+        if ([value isKindOfClass:NSNumber.class] && value.doubleValue >= 0 && value.doubleValue <= 100)
+            m->gpu = value.intValue;
         IOObjectRelease(gpu);
     }
     io_object_t battery = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("AppleSmartBattery"));
@@ -59,6 +61,57 @@ static void hardware(Machine *m) {
         NSNumber *max = properties(battery, @"MaxCapacity");
         if (charge && max.intValue > 0) m->battery = 100 * charge.intValue / max.intValue;
         IOObjectRelease(battery);
+    }
+}
+
+// Apple silicon exposes cumulative GPU nanoseconds per client, independently of device load.
+// Read the properties together so a disappearing queue can't change owners during a scan.
+bool raster_gpu_times(void *context, void (*record)(void *, int32_t, uint64_t, uint64_t)) {
+    @autoreleasepool {
+        io_object_t gpu = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("IOAccelerator"));
+        if (!gpu) return false;
+        io_iterator_t clients;
+        kern_return_t status = IORegistryEntryGetChildIterator(gpu, kIOServicePlane, &clients);
+        IOObjectRelease(gpu);
+        if (status != KERN_SUCCESS) return false;
+
+        bool found = false, valid = true;
+        io_object_t client;
+        while (valid && (client = IOIteratorNext(clients))) {
+            if (!IOObjectConformsTo(client, "AGXDeviceUserClient")) {
+                IOObjectRelease(client);
+                continue;
+            }
+            uint64_t entry;
+            CFMutableDictionaryRef raw = NULL;
+            valid = IORegistryEntryGetRegistryEntryID(client, &entry) == KERN_SUCCESS &&
+                IORegistryEntryCreateCFProperties(client, &raw, kCFAllocatorDefault, 0) == KERN_SUCCESS;
+            IOObjectRelease(client);
+            NSDictionary *props = CFBridgingRelease(raw);
+            NSString *creator = props[@"IOUserClientCreator"];
+            NSArray *queues = props[@"AppUsage"];
+            int pid;
+            char comma;
+            if (!valid || ![creator isKindOfClass:NSString.class] || ![queues isKindOfClass:NSArray.class] ||
+                sscanf(creator.UTF8String, "pid %d%c", &pid, &comma) != 2 || comma != ',' || pid <= 0) {
+                valid = false;
+                break;
+            }
+            uint64_t total = 0;
+            for (NSDictionary *queue in queues) {
+                NSNumber *time = [queue isKindOfClass:NSDictionary.class] ? queue[@"accumulatedGPUTime"] : nil;
+                if (![time isKindOfClass:NSNumber.class] || time.longLongValue < 0 ||
+                    __builtin_add_overflow(total, time.unsignedLongLongValue, &total)) {
+                    valid = false;
+                    break;
+                }
+                found = true;
+            }
+            if (valid) record(context, pid, entry, total);
+        }
+        valid = valid && IOIteratorIsValid(clients);
+        IOObjectRelease(clients);
+        return valid && found;
     }
 }
 
@@ -196,6 +249,7 @@ bool raster_machine(Machine *m, bool summary) {
         // File-backed cache and purgeable pages can be reclaimed.
         m->used = ((uint64_t)vm.internal_page_count + vm.wire_count + vm.compressor_page_count - vm.purgeable_count) * vm_kernel_page_size;
         m->cores = (int32_t)NSProcessInfo.processInfo.activeProcessorCount;
+        m->gpu = m->battery = -1;
         if (summary) return true;
         size_t len = sizeof(m->chip);
         sysctlbyname("machdep.cpu.brand_string", m->chip, &len, NULL, 0);
@@ -208,7 +262,6 @@ bool raster_machine(Machine *m, bool summary) {
         m->swap = sysctlbyname("vm.swapusage", &swap, &len, NULL, 0) ? UINT64_MAX : swap.xsu_used;
         struct statfs fs;
         m->available = statfs("/", &fs) ? UINT64_MAX : (uint64_t)fs.f_bavail * fs.f_bsize;
-        m->gpu = m->battery = -1;
         hardware(m);
         network(m);
         return true;
@@ -556,7 +609,7 @@ void raster_shortcuts(void) {
         row(@"Search by name or PID", @"⌘F  or  /");
         row(@"Next / previous filter", @"Tab  /  ⇧Tab");
         row(@"Sort by name", @"⌘0");
-        row(@"Sort by CPU, memory, disk, network", @"⌘1 – ⌘4");
+        row(@"Sort by CPU, memory, disk, network, GPU", @"⌘1 – ⌘5");
         row(@"Select first result / open actions", @"Return");
         row(@"Select first / last row", @"⌘↑  /  ⌘↓");
         row(@"Extend selection", @"⇧↑  /  ⇧↓");
@@ -576,7 +629,7 @@ void raster_shortcuts(void) {
         [grid rowAtIndex:grid.numberOfRows - 1].topPadding = 9;
         row(@"Pause or return to live", @"Space  /  ⌘P");
         row(@"Browse history without a selection", @"←  /  →");
-        row(@"Inspect peak CPU, memory, disk, network", @"⌥⌘1 – ⌥⌘4");
+        row(@"Inspect peak CPU, memory, disk, network, GPU", @"⌥⌘1 – ⌥⌘5");
         row(@"Switch / add device", @"⌘D  /  ⇧⌘D");
         row(@"Toggle remote terminal", @"⌘J");
         row(@"Minimize window", @"⌘M");
@@ -935,10 +988,19 @@ typedef struct {
     double tick;
     BOOL rolling;
 } Plot;
-static Plot plots[4];
+enum { PlotCount = 5 };
+static Plot plots[PlotCount];
+
+void raster_clear_plot(unsigned index) {
+    if (index >= PlotCount) return;
+    [plots[index].clip removeFromSuperlayer];
+    [plots[index].number removeFromSuperlayer];
+    plots[index] = (Plot){0};
+}
 
 // Hit-test the moving trace at its current position, before inspection freezes it.
 size_t raster_plot_slot(unsigned index, double fraction) {
+    if (index >= PlotCount) return 0;
     Plot *plot = &plots[index];
     NSInteger last = (NSInteger)(plot->samples.length / sizeof(float)) - 1;
     if (last < 1) return 0;
@@ -958,7 +1020,7 @@ bool raster_reduce_motion(void) {
 // Blend successive real readings without redrawing the process table for each frame.
 void raster_number(unsigned index, const char *text, bool live, double x, double y, double w, double h) {
     NSView *view = dashboard().contentView;
-    if (!view.layer || index >= 4) return;
+    if (!view.layer || index >= PlotCount) return;
     CATextLayer *label = plots[index].number;
     NSString *value = [NSString stringWithUTF8String:text];
     CGRect frame = CGRectMake(x + 11, NSHeight(view.bounds) - y - h + 1, w - 15, h - 4);
@@ -1051,7 +1113,7 @@ static CGPathRef curve(const float *values, size_t n, CGFloat step, CGFloat h,
 void raster_plot(unsigned index, unsigned rgb, const float *samples, size_t n, double tick,
                  bool live, double x, double y, double w, double h) {
     NSView *view = dashboard().contentView;
-    if (!view.layer || index >= 4 || w < 2 || h < 2) return;
+    if (!view.layer || index >= PlotCount || w < 2 || h < 2) return;
     Plot *p = &plots[index];
     CGRect frame = CGRectMake(x, NSHeight(view.bounds) - y - h, w, h);
     BOOL resize = !CGRectEqualToRect(frame, p->clip.frame) ||
@@ -1146,7 +1208,7 @@ void raster_readout(const char *value, double x, double y, double width, double 
         view.accessibilityElement = YES;
         view.accessibilityRole = NSAccessibilityGroupRole;
         view.accessibilityLabel = @"System usage";
-        view.accessibilityHelp = @"Command D switches devices. Command Shift D adds a device. Command J toggles the remote terminal. Command slash shows keyboard shortcuts. Command M minimizes the window. Command F searches. Tab and Shift Tab change the filter. Command 0 through 4 sorts available columns. Option Command 1 through 4 inspects chart peaks. Left and right browse history. Up and down select rows, then right expands and left collapses. Command click toggles a row. Shift selects a range. Command A selects all results. Return selects the first result or opens process actions. Command C copies selected process IDs. Command Delete asks to kill the selection. Space pauses or returns to live.";
+        view.accessibilityHelp = @"Command D switches devices. Command Shift D adds a device. Command J toggles the remote terminal. Command slash shows keyboard shortcuts. Command M minimizes the window. Command F searches. Tab and Shift Tab change the filter. Command 0 through 5 sorts available columns. Option Command 1 through 5 inspects chart peaks. Left and right browse history. Up and down select rows, then right expands and left collapses. Command click toggles a row. Shift selects a range. Command A selects all results. Return selects the first result or opens process actions. Command C copies selected process IDs. Command Delete asks to kill the selection. Space pauses or returns to live.";
     }
     if (!value) {
         if (items.count > next) [items removeObjectsInRange:NSMakeRange(next, items.count - next)];

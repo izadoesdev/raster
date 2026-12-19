@@ -111,7 +111,8 @@ fn validate(record: &Value, kind: &str) -> Result<()> {
                 value.is_null()
                     || match key {
                         "memory_pressure" => value.is_string(),
-                        "cpu_pct" => value.as_f64().is_some_and(|n| n >= 0.),
+                        "gpu_pct" if kind == "system" => value.as_u64().is_some_and(|n| n <= 100),
+                        "cpu_pct" | "gpu_pct" => value.as_f64().is_some_and(|n| n >= 0.),
                         _ => value.is_u64(),
                     }
             }
@@ -279,6 +280,26 @@ fn top_matches_groups_and_preserves_incomplete_counters() {
     assert_eq!(diff["rows"][0].get("read_bps"), Some(&Value::Null));
     b["rows"][1] = b["rows"][0].clone();
     assert!(compare(&a, &b).is_err());
+}
+
+#[test]
+fn gpu_diff_keeps_fractional_changes_and_ignores_partial_readings() {
+    let frame = |gpu| {
+        json!({"device":"local","timestamp":1,"by":"app","sort":"gpu",
+        "rows":[{"name":"editor","gpu_pct":gpu}]})
+    };
+    let before = frame(1.5);
+    let mut after = frame(4.75);
+    assert_eq!(
+        compare(&before, &after).unwrap()["rows"][0]["gpu_pct"],
+        3.25
+    );
+    after["rows"][0]["partial"] = json!(["gpu"]);
+    assert_eq!(
+        compare(&before, &after).unwrap()["rows"][0]["gpu_pct"],
+        Value::Null
+    );
+    assert!(compare(&before, &frame(-1.)).is_err());
 }
 
 #[test]

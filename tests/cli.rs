@@ -36,6 +36,8 @@ fn bounded_streams_have_rates_from_the_first_frame() {
     for frame in results {
         let system = &frame["system"];
         assert!((0.0..=100.0).contains(&system["cpu_pct"].as_f64().unwrap()));
+        let gpu = system.get("gpu_pct").unwrap();
+        assert!(gpu.is_null() || gpu.as_u64().is_some_and(|n| n <= 100));
         assert!(system["memory_bytes"].as_u64().unwrap() > 0);
         assert!(system["memory_total_bytes"].as_u64() >= system["memory_bytes"].as_u64());
         assert!(frame.get("rows").is_none());
@@ -215,6 +217,7 @@ fn invalid_requests_never_emit_partial_json_or_invoke_a_shell() {
         &["status", "--peak", "2"],
         &["top", "--fields", "peak_at"],
         &["top", "--sort", "cpu", "--above", "NaN"],
+        &["top", "--sort", "gpu", "--above", "10MiB"],
         &["top", "--above", "1GiB"],
         &["status", "--count", "0"],
         &["status", "--fields", "pid"],
@@ -333,6 +336,38 @@ fn selected_fields_keep_ranking_and_never_include_the_observer() {
         && r["pid"] != pid
         && r["memory_bytes"].is_number()
         && r.as_object().unwrap().len() == 2));
+}
+
+#[test]
+fn gpu_snapshots_rank_measured_processes_before_missing_readings() {
+    let data = frames(
+        raster(&[
+            "top",
+            "--fresh",
+            "--fields",
+            "pid,gpu_pct",
+            "--limit",
+            "all",
+        ])
+        .output()
+        .unwrap(),
+    );
+    let frame = &data[0];
+    assert_eq!(frame["sort"], "gpu");
+    assert_eq!(frame["by"], "process");
+    let rows = frame["rows"].as_array().unwrap();
+    assert!(!rows.is_empty());
+    let mut previous = f64::INFINITY;
+    for row in rows {
+        let gpu = row.get("gpu_pct").unwrap();
+        if gpu.is_null() {
+            previous = -1.;
+        } else {
+            let value = gpu.as_f64().unwrap();
+            assert!(value >= 0. && value <= previous);
+            previous = value;
+        }
+    }
 }
 
 #[test]

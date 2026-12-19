@@ -33,6 +33,10 @@ pub struct Machine {
 
 unsafe extern "C" {
     fn raster_machine(machine: *mut Machine, summary: bool) -> bool;
+    fn raster_gpu_times(
+        context: *mut std::ffi::c_void,
+        record: extern "C" fn(*mut std::ffi::c_void, i32, u64, u64),
+    ) -> bool;
     fn raster_traffic(
         interfaces: u64,
         context: *mut std::ffi::c_void,
@@ -75,6 +79,7 @@ type Pair = [u64; 2];
 #[derive(Default, Clone, Copy, Debug, PartialEq)]
 pub struct Usage {
     pub cpu: Option<f64>,
+    pub gpu: Option<f64>,
     pub memory: u64,
     pub disk: Option<Pair>,
     pub network: Option<Pair>,
@@ -90,6 +95,9 @@ impl Usage {
         };
         if let Some(cpu) = other.cpu {
             *self.cpu.get_or_insert(0.) += cpu;
+        }
+        if let Some(gpu) = other.gpu {
+            *self.gpu.get_or_insert(0.) += gpu;
         }
         self.memory = self.memory.saturating_add(other.memory);
         self.disk = combine(self.disk, other.disk);
@@ -208,6 +216,7 @@ pub struct Report {
     pub groups: Vec<Group>,
     pub count: usize,
     pub network_ok: bool,
+    pub gpu_ok: bool,
 }
 
 struct Counters {
@@ -229,7 +238,32 @@ pub struct Sample {
     pub timestamp: libc::time_t,
     machine: Machine,
     processes: HashMap<i32, Counters>,
+    gpu: Option<GpuTimes>,
     pub network_ok: bool,
+}
+
+// A process can open several clients and close any one between samples.
+type GpuTimes = HashMap<(i32, u64), u64>;
+
+fn gpu_times() -> Option<GpuTimes> {
+    extern "C" fn record(context: *mut std::ffi::c_void, pid: i32, entry: u64, ns: u64) {
+        // The callback is synchronous and never retains the map.
+        let times = unsafe { &mut *context.cast::<GpuTimes>() };
+        times.insert((pid, entry), ns);
+    }
+    let mut times = GpuTimes::new();
+    unsafe { raster_gpu_times((&raw mut times).cast(), record) }.then_some(times)
+}
+
+fn gpu_deltas(now: &GpuTimes, old: &GpuTimes) -> HashMap<i32, Option<u64>> {
+    let mut deltas = HashMap::new();
+    for (&key @ (pid, _), &ns) in now {
+        // A new client started at zero. A counter that went backwards has no usable baseline.
+        let delta = ns.checked_sub(old.get(&key).copied().unwrap_or(0));
+        let sum = deltas.entry(pid).or_insert(Some(0u64));
+        *sum = sum.and_then(|n| n.checked_add(delta?));
+    }
+    deltas
 }
 
 fn rate(now: Pair, old: Pair, dt: f64) -> Option<Pair> {
@@ -560,6 +594,7 @@ impl Sample {
             timestamp: unsafe { libc::time(std::ptr::null_mut()) },
             machine,
             processes: HashMap::new(),
+            gpu: None,
             network_ok: false,
         }
     }
@@ -583,6 +618,7 @@ impl Sample {
             }
         }
         let mut m: Machine = unsafe { mem::zeroed() };
+        m.gpu = -1;
         m.ram = total.filter(|&n| n > 0)?;
         m.used = m.ram.checked_sub(available?)?;
         m.swap = match (swap, free) {
@@ -593,7 +629,7 @@ impl Sample {
     }
 
     pub fn collect(previous: Option<&Self>) -> Result<Self, &'static str> {
-        Self::system(false)?.read_processes(previous, true, true)
+        Self::system(false)?.read_processes(previous, true, true, true)
     }
 
     // A project snapshot needs working directories and footprints, not launch paths.
@@ -633,7 +669,11 @@ impl Sample {
         previous: Option<&Self>,
         network: bool,
         paths: bool,
+        gpu: bool,
     ) -> Result<Self, &'static str> {
+        if gpu {
+            self.gpu = gpu_times();
+        }
         let mut totals = network.then(|| traffic(EXTERNAL)).flatten();
         let fallback = (network && totals.is_none())
             .then(nettop)
@@ -744,6 +784,7 @@ impl Sample {
             timestamp: unsafe { libc::time(std::ptr::null_mut()) },
             machine,
             processes,
+            gpu: None,
             network_ok: false,
         })
     }
@@ -773,8 +814,14 @@ impl Sample {
         let dt = previous.and_then(|s| self.interval(s)).unwrap_or_default();
         let prev = previous.filter(|_| dt > 0.);
         let network_ok = self.network_ok && previous.is_none_or(|old| old.network_ok);
+        let gpu = self
+            .gpu
+            .as_ref()
+            .zip(prev.and_then(|s| s.gpu.as_ref()))
+            .map(|(now, old)| gpu_deltas(now, old));
         let mut system = Usage {
             memory: m.used,
+            gpu: (m.gpu >= 0).then_some(m.gpu as f64),
             ..Default::default()
         };
         if let Some(old) = prev.map(|s| s.machine) {
@@ -847,6 +894,14 @@ impl Sample {
                 if old.is_some() || (p.remote_user.is_none() && p.start > prev.machine.ticks) {
                     let cpu = p.cpu_seconds - old.map_or(0., |o| o.cpu_seconds);
                     usage.cpu = Some((cpu * 100. / dt / m.cores as f64).clamp(0., 100.));
+                    if let Some(deltas) = &gpu {
+                        // Only a complete driver scan can distinguish an idle PID from a missing sample.
+                        usage.gpu = deltas
+                            .get(&pid)
+                            .copied()
+                            .unwrap_or(Some(0))
+                            .map(|ns| ns as f64 / 1e9 / dt * 100.);
+                    }
                     let delta = |now: Option<Pair>, old: Option<Pair>| {
                         now.and_then(|a| rate(a, old.unwrap_or_default(), dt))
                     };
@@ -874,6 +929,7 @@ impl Sample {
             groups,
             count: self.processes.len(),
             network_ok,
+            gpu_ok: gpu.is_some(),
         }
     }
 }
@@ -928,6 +984,8 @@ mod tests {
         let second = parse(&frame).unwrap();
         let r = second.report(Some(&first));
         assert_eq!(r.system.cpu, Some(25.));
+        assert_eq!(r.system.gpu, None);
+        assert!(!r.gpu_ok && r.groups.iter().all(|g| g.usage.gpu.is_none()));
         assert_eq!(r.system.network, Some([200, 3000]));
         assert_eq!(r.system.disk, None);
         assert_eq!(r.groups.len(), 2);
@@ -947,6 +1005,84 @@ mod tests {
         assert!(parse(&frame).unwrap().report(None).groups.is_empty());
         frame["cores"] = 0.into();
         assert!(parse(&frame).is_none());
+    }
+
+    #[test]
+    fn gpu_time_tracks_clients_across_churn_resets_and_missed_scans() {
+        let frame = |t, gpu| {
+            let raw = serde_json::json!({
+                "uptime":t, "cores":8, "ram":4096, "used":1024, "cpu":[t,t],
+                "processes":[[1,"paint",11,1,150,null,true], [2,"paint",12,1,100,null,true],
+                             [3,"idle",13,1,50,null,true]]
+            });
+            let mut sample = Sample::remote(raw.to_string().as_bytes()).unwrap();
+            sample.machine.gpu = 37;
+            sample.gpu = gpu;
+            sample
+        };
+        let first = frame(
+            1,
+            Some(GpuTimes::from([
+                ((1, 10), 1_000_000_000),
+                ((1, 11), 2_000_000_000),
+                ((2, 12), 50_000_000),
+            ])),
+        );
+        let mut last = frame(
+            3,
+            Some(GpuTimes::from([
+                ((1, 10), 1_250_000_000),
+                ((1, 13), 125_000_000),
+                ((2, 12), 175_000_000),
+            ])),
+        );
+        let paint = |r: &Report| {
+            r.groups
+                .iter()
+                .find(|g| g.name() == "paint")
+                .unwrap()
+                .usage
+                .gpu
+        };
+        let r = last.report(Some(&first));
+        assert_eq!(r.system.gpu, Some(37.));
+        assert_eq!(paint(&r), Some(25.));
+        assert_eq!(
+            r.groups
+                .iter()
+                .find(|g| g.name() == "idle")
+                .unwrap()
+                .usage
+                .gpu,
+            Some(0.)
+        );
+        let reset = frame(
+            4,
+            Some(GpuTimes::from([((1, 10), 10), ((2, 12), 425_000_000)])),
+        );
+        let r = reset.report_by(Some(&last), GroupBy::Process);
+        let value = |pid| {
+            r.groups
+                .iter()
+                .find(|g| g.members[0].pid == pid)
+                .unwrap()
+                .usage
+                .gpu
+        };
+        assert_eq!(value(1), None);
+        assert_eq!(value(2), Some(25.));
+        last.gpu = None;
+        for r in [
+            first.report(None),
+            last.report(Some(&first)),
+            reset.report(Some(&last)),
+        ] {
+            assert!(!r.gpu_ok);
+            assert_eq!(paint(&r), None);
+        }
+        let recovered = frame(5, Some(GpuTimes::from([((1, 10), 500_000_010)])));
+        assert_eq!(paint(&recovered.report(Some(&reset))), Some(50.));
+        assert_eq!(paint(&frame(10, recovered.gpu).report(Some(&reset))), None);
     }
 
     #[test]
@@ -1004,6 +1140,7 @@ mod tests {
         let mut sample = Sample {
             machine,
             timestamp: 100,
+            gpu: None,
             network_ok: true,
             processes: HashMap::from([
                 (2, process(1, "/Applications/Art.app/Contents/MacOS/Art")),
@@ -1021,6 +1158,7 @@ mod tests {
         let mut previous = Sample {
             machine,
             timestamp: sample.timestamp,
+            gpu: None,
             processes: HashMap::new(),
             network_ok: true,
         };

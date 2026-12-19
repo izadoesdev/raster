@@ -30,9 +30,9 @@ from the current or previous Unix second. This includes --count 1. Add
 --fresh to measure after launch. Missing or stale data triggers a live read.
 Projects, --all, --peak, --delta and streams always sample live.
 
-CPU and I/O need two samples. Live snapshots start ~400 ms apart on Mac and
-Linux, and ~1 second apart on Windows. Streams repeat every second except
-remote status (~3 seconds).
+CPU, I/O and per-process GPU readings need two samples. Live snapshots start
+~400 ms apart on Mac and Linux, and ~1 second apart on Windows. Streams repeat
+every second except remote status (~3 seconds).
 
 ## Repeated dashboard reads
 
@@ -52,7 +52,7 @@ failure to open one of the 16 sessions exits nonzero.
 ## Top options
 
     --by app|process|project      Project uses the nearest local Git root
-    --sort cpu|memory|disk|network   Descending, CPU is % of the whole machine
+    --sort cpu|memory|disk|network|gpu   Descending, GPU is local only
     --name NAME or --match TEXT   Exact name or substring, case-insensitive
     --limit N|all                 Limit after filtering and ranking
     --since 30s|5m                Look back at recorded app peaks, up to 5 minutes
@@ -60,9 +60,10 @@ failure to open one of the 16 sessions exits nonzero.
     --delta N                     Rank positive changes over N sample intervals
     --above VALUE                 Strict threshold on the sort metric or its delta
 
---above accepts CPU points or bytes (KiB, MiB, GiB, KB, MB, GB). Disk and
-network combine both directions in bytes per second. --watch --above emits
-only matching windows. Finite queries return empty rows if nothing matches.
+--above accepts CPU or GPU percentage points (such as 5%) or bytes
+(KiB, MiB, GiB, KB, MB, GB). Disk and network combine both directions
+in bytes per second. --watch --above emits only matching windows.
+Finite queries return empty rows if nothing matches.
 
 Use --since for the past. Use --peak to sample from now, even if a process
 exits before the result. Use --delta for net growth
@@ -85,6 +86,8 @@ so omit --count and --watch.
 
     raster status --fields memory_bytes,memory_total_bytes
     raster top --since 5m --fields name,cpu_pct,peak_at --limit 3
+    raster top --since 1m --fields name,gpu_pct,peak_at --limit 3
+    raster top --by process --sort gpu --above 5% --json
     raster top --fields pid,memory_bytes --limit 3
     raster top --fields pid,name,memory_bytes,peak_at --peak 10 --limit 3
     raster top --fields path,memory_bytes,processes
@@ -102,10 +105,17 @@ so omit --count and --watch.
 ## JSON fields
 
 Full status and top return device, timestamp (Unix seconds) and system. Top adds
-rows, by and sort. CPU is cpu_pct, memory is memory_bytes, rates are read_bps,
-write_bps, rx_bps and tx_bps in bytes per second. System adds memory_total_bytes,
-memory_pressure, swap_bytes, disk_free_bytes, cores, gpu_pct and battery_pct.
-null means unavailable. Remote network and Windows disk are totals only.
+rows, by and sort. CPU is cpu_pct (percent of the whole machine), memory is
+memory_bytes and rates are read_bps, write_bps, rx_bps and tx_bps in bytes
+per second. System adds memory_total_bytes, memory_pressure, swap_bytes,
+disk_free_bytes, cores and battery_pct. null means unavailable.
+Remote network and Windows disk are totals only.
+
+On this Mac, system.gpu_pct is the driver's device utilization. Each row's
+gpu_pct measures GPU time over the sample interval. One GPU second per
+second is 100%. Work can overlap, so rows may exceed 100% and their sum
+can differ from device utilization. Missing GPU samples make GPU peak
+history incomplete. SSH targets return null and cannot sort by GPU.
 
 Rows add name, processes, pid for process or path for project. Only processes
 with readable working directories under Git roots count as projects. Use

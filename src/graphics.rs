@@ -30,6 +30,7 @@ unsafe extern "C" {
     pub fn raster_reduce_motion() -> bool;
     pub fn raster_dashboard_hidden() -> bool;
     pub fn raster_plot_slot(index: u32, fraction: f64) -> usize;
+    pub fn raster_clear_plot(index: u32);
     fn raster_number(
         index: u32,
         text: *const libc::c_char,
