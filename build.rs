@@ -30,26 +30,34 @@ fn main() {
             "--scratch-path",
         ])
         .arg(&swift)
-        .args([
-            "-Xswiftc",
-            "-Osize",
-            "-Xswiftc",
-            "-file-prefix-map",
-            "-Xswiftc",
-        ])
-        .arg(format!("{}=~", env::var("HOME").unwrap()))
+        .args(
+            [
+                "-Osize",
+                "-Xfrontend",
+                "-disable-reflection-metadata",
+                "-Xfrontend",
+                "-conditional-runtime-records",
+                "-file-prefix-map",
+                &format!("{}=~", env::var("HOME").unwrap()),
+            ]
+            .into_iter()
+            .flat_map(|arg| ["-Xswiftc", arg]),
+        )
         .status()
         .expect("Swift 6.2 or newer is required to build Raster");
     assert!(status.success(), "Swift terminal build failed");
     println!("cargo:rustc-link-search=native={}/release", swift.display());
     println!("cargo:rustc-link-lib=static=RasterTerminal");
-    let compiler = Command::new("xcrun")
-        .args(["--find", "swiftc"])
-        .output()
-        .unwrap();
-    let path = PathBuf::from(String::from_utf8(compiler.stdout).unwrap().trim());
-    let lib = path.ancestors().nth(2).unwrap().join("lib/swift/macosx");
-    println!("cargo:rustc-link-search=native={}", lib.display());
+    // Rust skips Clang's default libraries. The macOS availability check needs its runtime.
+    for arg in ["-print-file-name=lib/swift/macosx", "-print-runtime-dir"] {
+        let path = Command::new("xcrun").args(["clang", arg]).output().unwrap();
+        assert!(path.status.success(), "Could not locate the Xcode runtime");
+        println!(
+            "cargo:rustc-link-search=native={}",
+            String::from_utf8(path.stdout).unwrap().trim()
+        );
+    }
+    println!("cargo:rustc-link-lib=static=clang_rt.osx");
     println!("cargo:rustc-link-search=native=/usr/lib/swift");
-    println!("cargo:rustc-link-arg=-Wl,-rpath,/usr/lib/swift");
+    println!("cargo:rustc-link-arg=-Wl,-no_exported_symbols,-rpath,/usr/lib/swift");
 }

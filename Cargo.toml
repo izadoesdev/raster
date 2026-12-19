@@ -20,7 +20,7 @@ cc = "1"
 
 [profile.release]
 strip = "symbols"
-opt-level = "s"
+opt-level = "z"
 lto = "fat"
 codegen-units = 1
 panic = "abort"

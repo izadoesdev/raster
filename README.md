@@ -120,6 +120,8 @@ open target/Raster.app
 
 The local build stays in `target/`. You can run it alongside a Homebrew installation. Both copies use the same macOS preferences for saved devices.
 
+`make install` copies the signed app to `~/Applications` using filesystem compression where available. `make package` creates a `.tar.xz` archive in `target/` and prints its SHA-256 digest.
+
 Run the checks before submitting a change. `make test` runs the integration tests through the signed CLI in the app bundle.
 
 ```sh

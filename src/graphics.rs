@@ -96,11 +96,19 @@ impl Icons {
                     }
                 }
                 Arc::new(RenderImage::new([Frame::new(pixels)]))
-            });
-        div()
-            .flex_none()
-            .size(px(side))
-            .child(img(image.clone()).size_full())
+            })
+            .clone();
+        // AppKit already decoded these pixels. Skip GPUI's file and URL image loaders.
+        let icon = canvas(
+            |_, _, _| (),
+            move |bounds, _, window, _| {
+                if let Err(error) = window.paint_image(bounds, Default::default(), image, 0, false)
+                {
+                    eprintln!("Raster icon: {error}");
+                }
+            },
+        );
+        div().flex_none().size(px(side)).child(icon.size_full())
     }
 }
 
