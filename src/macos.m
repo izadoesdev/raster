@@ -5,6 +5,7 @@
 #import <sys/proc.h>
 #import <mach/mach.h>
 #import <mach/mach_time.h>
+#import <os/lock.h>
 #import <net/if.h>
 #import <net/route.h>
 #import <sys/ioctl.h>
@@ -15,6 +16,14 @@
 
 // The same layout as Machine in stats.rs. Rates are computed from successive totals.
 typedef struct {
+    uint64_t gpu_memory;
+    uint32_t performance, efficiency, gpu_cores;
+    uint32_t mhz[3], max_mhz[3]; // Performance, efficiency, GPU.
+    float celsius[2];
+    char gpu_name[96];
+} Hardware;
+
+typedef struct {
     uint64_t busy, idle, used, ram, swap, available;
     uint64_t read, write, received, sent;
     uint64_t ticks;
@@ -22,6 +31,7 @@ typedef struct {
     int32_t gpu, battery, cores;
     uint32_t pressure;
     char chip[96];
+    Hardware hardware;
 } Machine;
 
 static id properties(io_object_t service, NSString *key) {
@@ -48,11 +58,15 @@ static void hardware(Machine *m) {
     } else m->read = UINT64_MAX;
 
     io_object_t gpu = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("IOAccelerator"));
+    m->hardware.gpu_memory = UINT64_MAX;
     if (gpu) {
         NSDictionary *stats = properties(gpu, @"PerformanceStatistics");
         NSNumber *value = [stats isKindOfClass:NSDictionary.class] ? stats[@"Device Utilization %"] : nil;
         if ([value isKindOfClass:NSNumber.class] && value.doubleValue >= 0 && value.doubleValue <= 100)
             m->gpu = value.intValue;
+        NSNumber *memory = [stats isKindOfClass:NSDictionary.class] ? stats[@"In use system memory"] : nil;
+        if ([memory isKindOfClass:NSNumber.class] && memory.longLongValue >= 0)
+            m->hardware.gpu_memory = memory.unsignedLongLongValue;
         IOObjectRelease(gpu);
     }
     io_object_t battery = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("AppleSmartBattery"));
@@ -61,6 +75,111 @@ static void hardware(Machine *m) {
         NSNumber *max = properties(battery, @"MaxCapacity");
         if (charge && max.intValue > 0) m->battery = 100 * charge.intValue / max.intValue;
         IOObjectRelease(battery);
+    }
+}
+
+// Read-only AppleSMC key metadata (9) and data (5). Only float sensors report
+// Celsius in this layout. Missing or unfamiliar keys do not contribute to the mean.
+typedef struct {
+    uint32_t key;
+    uint8_t version[6];
+    uint32_t limits[4];
+    struct { uint32_t size, type; uint8_t attributes; } info;
+    uint8_t result, status, command;
+    uint32_t index;
+    uint8_t data[32];
+} SensorMessage;
+_Static_assert(sizeof(SensorMessage) == 80, "AppleSMC message layout");
+
+static bool readSensor(io_connect_t port, uint32_t key, bool metadata, SensorMessage *reply) {
+    SensorMessage request = { .key = key, .command = metadata ? 9 : 5 };
+    if (!metadata) request.info.size = sizeof(float);
+    size_t size = sizeof(*reply);
+    return IOConnectCallStructMethod(port, 2, &request, sizeof(request), reply, &size) == KERN_SUCCESS &&
+           size == sizeof(*reply) && !reply->result;
+}
+
+// Keep only the available keys after discovery. The lists are zero-terminated.
+static float temperature(io_connect_t port, uint32_t *keys, bool discover) {
+    SensorMessage reply;
+    float sum = 0;
+    size_t valid = 0;
+    if (discover) {
+        size_t n = 0;
+        for (size_t i = 0; keys[i]; i++) {
+            if (readSensor(port, keys[i], true, &reply) &&
+                reply.info.size == sizeof(float) && reply.info.type == 'flt ')
+                keys[n++] = keys[i];
+        }
+        keys[n] = 0;
+    }
+    for (size_t i = 0; keys[i]; i++) {
+        if (!readSensor(port, keys[i], false, &reply)) continue;
+        float c;
+        memcpy(&c, reply.data, sizeof(c));
+        if (c > 10 && c < 130) { sum += c; valid++; }
+    }
+    return valid ? sum / valid : 0;
+}
+
+static void temperatures(Hardware *h, bool m3) {
+    io_service_t smc = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("AppleSMC"));
+    if (!smc) return;
+    io_connect_t port;
+    kern_return_t opened = IOServiceOpen(smc, mach_task_self(), 0, &port);
+    IOObjectRelease(smc);
+    if (opened != KERN_SUCCESS) return;
+
+    // Probe known die sensors once instead of walking thousands of SMC keys each second.
+    static uint32_t cpu[] = {'Tp01','Tp05','Tp09','Tp0D','Tp0V','Tp0Y','Tp0b','Tp0e',
+                             'Te05','Te0S','Tp00','Tp04','Tp0O','Tp0R',0};
+    static uint32_t gpu[] = {'Tg05','Tg0G','Tg0H','Tg0K','Tg0L','Tg0f','Tg0j','Tg1U','Tg1k','Tg0U','Tg0X',0};
+    static uint32_t cpu3[] = {'Te05','Te0L','Te0P','Te0S','Tf04','Tf09','Tf44','Tf49',0};
+    static uint32_t gpu3[] = {'Tf14','Tf18','Tf24','Tf28',0};
+    static bool discovered;
+    h->celsius[0] = temperature(port, m3 ? cpu3 : cpu, !discovered);
+    h->celsius[1] = temperature(port, m3 ? gpu3 : gpu, !discovered);
+    discovered = true;
+    IOServiceClose(port);
+}
+
+extern void raster_clocks(uint64_t previous, uint64_t tick, uint32_t mhz[3], uint32_t max_mhz[3]);
+
+void raster_sensors(Machine *m, uint64_t previous) {
+    @autoreleasepool {
+        Hardware *h = &m->hardware;
+        static Hardware model;
+        static dispatch_once_t once;
+        dispatch_once(&once, ^{
+            char name[32] = {};
+            size_t size = sizeof(name);
+            if (!sysctlbyname("hw.perflevel0.name", name, &size, NULL, 0) && !strcmp(name, "Performance")) {
+                size = sizeof(model.performance);
+                sysctlbyname("hw.perflevel0.physicalcpu", &model.performance, &size, NULL, 0);
+            }
+            size = sizeof(name);
+            if (!sysctlbyname("hw.perflevel1.name", name, &size, NULL, 0) && !strcmp(name, "Efficiency")) {
+                size = sizeof(model.efficiency);
+                sysctlbyname("hw.perflevel1.physicalcpu", &model.efficiency, &size, NULL, 0);
+            }
+            io_service_t gpu = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("IOAccelerator"));
+            if (gpu) {
+                NSString *name = properties(gpu, @"model");
+                NSNumber *cores = properties(gpu, @"gpu-core-count");
+                if ([name isKindOfClass:NSString.class])
+                    [name getCString:model.gpu_name maxLength:sizeof(model.gpu_name) encoding:NSUTF8StringEncoding];
+                if ([cores isKindOfClass:NSNumber.class] && cores.intValue > 0) model.gpu_cores = cores.unsignedIntValue;
+                IOObjectRelease(gpu);
+            }
+        });
+        uint64_t memory = h->gpu_memory;
+        *h = model;
+        h->gpu_memory = memory;
+        static os_unfair_lock lock = OS_UNFAIR_LOCK_INIT;
+        os_unfair_lock_lock(&lock);
+        temperatures(h, strstr(m->chip, "Apple M3") != NULL);
+        raster_clocks(previous, m->ticks, h->mhz, h->max_mhz);
+        os_unfair_lock_unlock(&lock);
     }
 }
 
@@ -627,6 +746,7 @@ void raster_shortcuts(void) {
         }
         row(@"Monitoring", @"");
         [grid rowAtIndex:grid.numberOfRows - 1].topPadding = 9;
+        row(@"Show or hide hardware details", @"⌘I");
         row(@"Pause or return to live", @"Space  /  ⌘P");
         row(@"Browse history without a selection", @"←  /  →");
         row(@"Inspect peak CPU, memory, disk, network, GPU", @"⌥⌘1 – ⌥⌘5");
@@ -1208,7 +1328,7 @@ void raster_readout(const char *value, double x, double y, double width, double 
         view.accessibilityElement = YES;
         view.accessibilityRole = NSAccessibilityGroupRole;
         view.accessibilityLabel = @"System usage";
-        view.accessibilityHelp = @"Command D switches devices. Command Shift D adds a device. Command J toggles the remote terminal. Command slash shows keyboard shortcuts. Command M minimizes the window. Command F searches. Tab and Shift Tab change the filter. Command 0 through 5 sorts available columns. Option Command 1 through 5 inspects chart peaks. Left and right browse history. Up and down select rows, then right expands and left collapses. Command click toggles a row. Shift selects a range. Command A selects all results. Return selects the first result or opens process actions. Command C copies selected process IDs. Command Delete asks to kill the selection. Space pauses or returns to live.";
+        view.accessibilityHelp = @"Command D switches devices. Command Shift D adds a device. Command J toggles the remote terminal. Command slash shows keyboard shortcuts. Command M minimizes the window. Command I toggles hardware details on this Mac. Command F searches. Tab and Shift Tab change the filter. Command 0 through 5 sorts available columns. Option Command 1 through 5 inspects chart peaks. Left and right browse history. Up and down select rows, then right expands and left collapses. Command click toggles a row. Shift selects a range. Command A selects all results. Return selects the first result or opens process actions. Command C copies selected process IDs. Command Delete asks to kill the selection. Space pauses or returns to live.";
     }
     if (!value) {
         if (items.count > next) [items removeObjectsInRange:NSMakeRange(next, items.count - next)];

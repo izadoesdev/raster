@@ -135,6 +135,12 @@ Raster keeps recording the selected device once a second when you minimize the d
 
 The charts keep 60 detailed readings per device. The CLI keeps five minutes of app totals in memory. Switching devices leaves a gap on the previous device. Press **⌘P** while live to pause recording. Quitting clears the history.
 
+## Hardware details
+
+On **This Mac**, click the chip name (ⓘ in a narrow window) or press **⌘I**. Expand the panel even after a spike and scrub the charts to see the CPU and GPU readings from that second. Hover over the panel for maximum clock speeds.
+
+Raster shows the chip models, core counts and the GPU’s use of shared memory. On supported Apple silicon Macs, it estimates clock speeds from time spent at each active frequency for performance cores, efficiency cores and the GPU. Temperatures average the available CPU or GPU sensors. These readings use undocumented macOS interfaces. A dash means the reading is unavailable, including clocks before the first full interval.
+
 ## Connect a device
 
 1. Set up SSH key access and verify the host key in Terminal. Linux needs Python 3. Windows needs OpenSSH Server and PowerShell.

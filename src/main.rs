@@ -92,6 +92,14 @@ fn speed_text(n: u64) -> String {
     text + unit
 }
 
+fn clock_speed(mhz: u32) -> String {
+    match mhz {
+        0 => "—".into(),
+        1..1000 => format!("{mhz} MHz"),
+        _ => format!("{:.2} GHz", mhz as f64 / 1000.),
+    }
+}
+
 impl Column {
     fn sortable(self, device: Option<&remote::Device>) -> bool {
         device.is_none_or(|d| {
@@ -232,6 +240,8 @@ impl stats::Group {
 enum Detail {
     Pause,
     Terminal,
+    Hardware,
+    Sensors,
     Chart(Column),
     Cell(usize, Column),
 }
@@ -243,7 +253,7 @@ impl Render for Tip {
         let raster = self.0.read(cx);
         let text = raster.detail(self.1);
         // The native chart layers sit above GPUI. Keep their help below the plots.
-        let clearance = if matches!(self.1, Detail::Chart(_)) {
+        let clearance = if matches!(self.1, Detail::Chart(_) | Detail::Sensors) {
             let bottom = raster.plots().last().unwrap().bounds.get().bottom();
             (bottom + px(5.) - window.mouse_position().y).max(px(0.))
         } else {
@@ -454,6 +464,7 @@ impl Report {
 
 struct Raster {
     terminal: bool,
+    show_hardware: bool,
     device: Option<remote::Device>,
     focus: FocusHandle,
     font: Font,
@@ -506,6 +517,7 @@ impl Raster {
         Self {
             device: None,
             terminal: false,
+            show_hardware: false,
             focus,
             font,
             icons: Icons::default(),
@@ -756,6 +768,22 @@ impl Raster {
 
     fn detail(&self, detail: Detail) -> String {
         match (detail, self.history.current()) {
+            (Detail::Hardware, _) => {
+                let action = if self.show_hardware { "Hide" } else { "Show" };
+                format!("{action} hardware details  ·  ⌘I")
+            }
+            (Detail::Sensors, Some(r)) => {
+                let mut text = String::from("Estimated clocks while active · Sensor averages");
+                for (name, mhz) in ["Performance", "Efficiency", "GPU"]
+                    .into_iter()
+                    .zip(r.machine.hardware.max_mhz)
+                {
+                    if mhz > 0 {
+                        write!(text, "\n{name} up to {}", clock_speed(mhz)).unwrap();
+                    }
+                }
+                text
+            }
             (Detail::Terminal, _) => {
                 let action = if self.terminal {
                     "Show processes"
@@ -1284,6 +1312,13 @@ impl Raster {
         cx.notify();
     }
 
+    fn toggle_hardware(&mut self, cx: &mut Context<Self>) {
+        if self.device.is_none() {
+            self.show_hardware = !self.show_hardware;
+            cx.notify();
+        }
+    }
+
     fn title(&self, compact: bool, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let button = |id: &'static str| {
             line()
@@ -1317,7 +1352,7 @@ impl Raster {
             })))
             .flex_none()
             .pl(px(if fullscreen { 14. } else { 85. }))
-            .pr(px(14.))
+            .pr(px(if compact { 10. } else { 14. }))
             .justify_between()
             .child(
                 line()
@@ -1358,22 +1393,57 @@ impl Raster {
                             )
                             .child(self.icons.get("chevron.down", 10., SECONDARY)),
                     )
-                    .when_some(self.history.current().filter(|_| !compact), |d, r| {
-                        let chip = match &self.device {
-                            Some(device) if device.windows => "Windows",
-                            Some(_) => "Linux",
-                            None => r.machine.chip(),
+                    .when_some(self.history.current(), |d, r| {
+                        if let Some(device) = &self.device {
+                            let os = if device.windows { "Windows" } else { "Linux" };
+                            return d.when(!compact, |d| {
+                                d.child(caption(
+                                    format!("{os}  ·  {} cores", r.machine.cores),
+                                    12.,
+                                    MUTED,
+                                ))
+                            });
+                        }
+                        let chip = format!("{}  ·  {} cores", r.machine.chip(), r.machine.cores);
+                        let state = if self.show_hardware {
+                            "expanded"
+                        } else {
+                            "collapsed"
                         };
-                        d.child(caption(
-                            format!("{chip}  ·  {} cores", r.machine.cores),
-                            12.,
-                            MUTED,
-                        ))
+                        d.child(
+                            line()
+                                .id("hardware")
+                                .h(px(25.))
+                                .rounded(px(5.))
+                                .px(px(6.))
+                                .gap(px(6.))
+                                .cursor_pointer()
+                                .flex_none()
+                                .when(self.show_hardware, |d| d.bg(rgb(PANEL)))
+                                .hover(|s| s.bg(rgb(0x2b2c30)))
+                                .tooltip(tip(cx, Detail::Hardware))
+                                .on_click(cx.listener(|v, _, _, cx| v.toggle_hardware(cx)))
+                                .child(readout(Some(format!(
+                                    "{chip}, hardware details {state}, Command I"
+                                ))))
+                                .when(!compact, |d| d.child(caption(chip, 12., SECONDARY)))
+                                .child(self.icons.get(
+                                    if self.show_hardware {
+                                        "chevron.up"
+                                    } else if compact {
+                                        "info.circle"
+                                    } else {
+                                        "chevron.down"
+                                    },
+                                    if compact { 15. } else { 10. },
+                                    SECONDARY,
+                                )),
+                        )
                     }),
             )
             .child(
                 line()
-                    .gap(px(9.))
+                    .gap(px(if compact { 5. } else { 9. }))
                     .flex_none()
                     .when_some(self.device.as_ref(), |d, device| {
                         let (icon, label) = if self.terminal {
@@ -1399,7 +1469,7 @@ impl Raster {
                     .child(
                         line()
                             .id("pause")
-                            .ml(px(4.))
+                            .when(!compact, |d| d.ml(px(4.)))
                             .justify_center()
                             .w(px(tween(
                                 window,
@@ -1433,6 +1503,134 @@ impl Raster {
                             }),
                     ),
             )
+    }
+
+    fn hardware_panel(
+        &self,
+        m: &stats::Machine,
+        compact: bool,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let h = &m.hardware;
+        let size = if compact { 11. } else { 12.5 };
+        let field = |label: String, value: String| {
+            line()
+                .flex_1()
+                .min_w_0()
+                .justify_between()
+                .gap(px(4.))
+                .child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .text_color(rgb(SECONDARY))
+                        .child(label),
+                )
+                .child(div().flex_none().child(value))
+        };
+        let row = |metric: Column,
+                   name: &str,
+                   (left, speed): (String, String),
+                   (right, value): (String, String),
+                   celsius: f32| {
+            let model = if compact {
+                name.trim_start_matches("Apple ")
+            } else {
+                name
+            };
+            let temp = if celsius > 0. {
+                format!("{celsius:.0} °C")
+            } else {
+                "—".into()
+            };
+            line()
+                .h(px(if compact { 23. } else { 26. }))
+                .gap(px(if compact { 9. } else { 24. }))
+                .when(metric == Column::Gpu, |d| {
+                    d.border_t_1().border_color(rgb(0x2b2c30))
+                })
+                .child(readout(Some(format!(
+                    "{} {name}, {left} {speed}, {right} {value}, {temp}",
+                    metric.label()
+                ))))
+                .child(
+                    line()
+                        .gap(px(6.))
+                        .flex_none()
+                        .w(px(if compact { 83. } else { 185. }))
+                        .when(!compact, |d| {
+                            d.child(self.icons.get(metric.symbol(), 14., metric.color()))
+                        })
+                        .child(
+                            caption(metric.label(), size, metric.color())
+                                .font_weight(FontWeight::MEDIUM),
+                        )
+                        .child(div().min_w_0().truncate().child(SharedString::new(model))),
+                )
+                .child(field(left, speed))
+                .child(field(right, value))
+                .child(
+                    line()
+                        .flex_none()
+                        .w(px(if compact { 40. } else { 68. }))
+                        .gap(px(6.))
+                        .justify_end()
+                        .when(!compact, |d| {
+                            d.child(self.icons.get("thermometer", 14., MUTED))
+                        })
+                        .child(temp),
+                )
+        };
+        let (cpu, secondary) = if h.performance > 0 && h.efficiency > 0 {
+            let p = if compact { "P" } else { " performance" };
+            let e = if compact { "E" } else { " efficiency" };
+            (
+                format!("{}{p}", h.performance),
+                (format!("{}{e}", h.efficiency), clock_speed(h.mhz[1])),
+            )
+        } else {
+            (
+                format!("{} cores", m.cores),
+                ("RAM".into(), format!("{:.0} GB", m.ram as f64 / GIB)),
+            )
+        };
+        let gpu = match h.gpu_cores {
+            0 => "Clock".into(),
+            n if compact => format!("{n}c"),
+            n => format!("{n} cores"),
+        };
+        let memory = match h.gpu_memory {
+            u64::MAX => "—".into(),
+            bytes => format!("{:.2} GB", bytes as f64 / GIB),
+        };
+        div()
+            .id("sensors")
+            .flex()
+            .flex_col()
+            .flex_none()
+            .mx(px(if compact { 10. } else { 14. }))
+            .px(px(if compact { 8. } else { 12. }))
+            .py(px(if compact { 2. } else { 4. }))
+            .rounded(px(6.))
+            .border_1()
+            .border_color(rgb(BORDER))
+            .bg(rgb(0x1a1b1e))
+            .text_size(px(size))
+            .tooltip(tip(cx, Detail::Sensors))
+            .child(row(
+                Column::Cpu,
+                m.chip(),
+                (cpu, clock_speed(h.mhz[0])),
+                secondary,
+                h.celsius[0],
+            ))
+            .child(row(
+                Column::Gpu,
+                h.gpu_name(),
+                (gpu, clock_speed(h.mhz[2])),
+                (if compact { "RAM" } else { "Shared memory" }.into(), memory),
+                h.celsius[1],
+            ))
     }
 
     fn card(
@@ -1510,7 +1708,7 @@ impl Raster {
             .when(metric == Column::Memory && self.device.is_none(), |d| {
                 d.min_w(px(156.))
             })
-            .h(px(if compact { 86. } else { 112. }))
+            .h_full()
             .id(("card", metric as usize))
             .rounded(px(6.))
             .bg(rgb(PANEL))
@@ -1581,7 +1779,7 @@ impl Raster {
             ))
     }
 
-    fn cards(&self, compact: bool, cx: &mut Context<Self>) -> Div {
+    fn cards(&self, compact: bool, height: f32, cx: &mut Context<Self>) -> Div {
         let gap = if compact { 7. } else { 9. };
         let slots = self.history.slots();
         let plots = self.plots();
@@ -1602,7 +1800,7 @@ impl Raster {
                     .into_iter()
                     .filter(|chunk| !chunk.is_empty())
                     .map(|chunk| {
-                        line().gap(px(gap)).children(
+                        line().h(px(height)).gap(px(gap)).children(
                             chunk
                                 .iter()
                                 .map(|d| self.card(d.clone(), &slots, selected, compact, cx)),
@@ -2214,6 +2412,7 @@ actions!(
         Minimize,
         Find,
         TogglePause,
+        ToggleHardware,
         ToggleTerminal,
         Devices,
         AddDevice
@@ -2226,6 +2425,20 @@ impl Render for Raster {
         let w: f32 = window.viewport_size().width.into();
         let compact = w < 700.;
         let narrow = w < 540.;
+        let details = self.device.is_none() && self.show_hardware;
+        let reveal = tween(
+            window,
+            "hardware-height",
+            if details { 1. } else { 0. },
+            self.motion,
+        );
+        // Leave a full process row below the comparison at the minimum window size.
+        let card_height = if compact {
+            let height: f32 = window.viewport_size().height.into();
+            86. - reveal * ((456. - height) / 2.).clamp(0., 15.)
+        } else {
+            112.
+        };
         let columns: &'static [Column] = if !compact {
             match &self.device {
                 None => &METRICS,
@@ -2268,6 +2481,7 @@ impl Render for Raster {
                 cx.notify();
             }))
             .on_action(cx.listener(|v, _: &TogglePause, _, cx| v.pause(cx)))
+            .on_action(cx.listener(|v, _: &ToggleHardware, _, cx| v.toggle_hardware(cx)))
             .on_action(cx.listener(|v, _: &ToggleTerminal, _, cx| v.toggle_terminal(cx)))
             .on_action(cx.listener(|v, _: &Devices, _, cx| v.devices(false, cx)))
             .on_action(cx.listener(|v, _: &AddDevice, _, cx| v.devices(true, cx)))
@@ -2278,7 +2492,21 @@ impl Render for Raster {
             // A fast drag can go straight from drag start to mouse up.
             .on_drop(cx.listener(Self::scrub))
             .child(self.title(compact, window, cx))
-            .child(self.cards(compact, cx))
+            .when_some(
+                self.history
+                    .current()
+                    .filter(|_| self.device.is_none() && reveal > 0.),
+                |d, r| {
+                    d.child(
+                        div()
+                            .flex_none()
+                            .overflow_hidden()
+                            .h(px(reveal * if compact { 59. } else { 71. }))
+                            .child(self.hardware_panel(&r.machine, compact, cx)),
+                    )
+                },
+            )
+            .child(self.cards(compact, card_height, cx))
             .when_some(self.history.selected.as_ref(), |d, point| {
                 d.child(self.changes(point, w))
             })
@@ -2377,6 +2605,7 @@ fn main() {
             KeyBinding::new("cmd-h", Hide, None),
             KeyBinding::new("cmd-f", Find, None),
             KeyBinding::new("cmd-p", TogglePause, None),
+            KeyBinding::new("cmd-i", ToggleHardware, None),
             KeyBinding::new("cmd-j", ToggleTerminal, None),
             KeyBinding::new("cmd-d", Devices, None),
             KeyBinding::new("cmd-shift-d", AddDevice, None),
@@ -2399,6 +2628,7 @@ fn main() {
                     MenuItem::action("Devices", Devices),
                     MenuItem::action("Add Device…", AddDevice),
                     MenuItem::action("Toggle Remote Terminal", ToggleTerminal),
+                    MenuItem::action("Hardware Details", ToggleHardware),
                     MenuItem::separator(),
                     MenuItem::action("Find App or Process", Find),
                     MenuItem::action("Pause or Resume", TogglePause),

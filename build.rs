@@ -3,6 +3,7 @@ use std::{env, path::PathBuf, process::Command};
 fn main() {
     for path in [
         "src/macos.m",
+        "src/clocks.m",
         "src/terminal",
         "Package.swift",
         "Package.resolved",
@@ -11,9 +12,11 @@ fn main() {
     }
     cc::Build::new()
         .file("src/macos.m")
+        .file("src/clocks.m")
         .flag("-fobjc-arc")
         .compile("macos");
     println!("cargo:rustc-link-lib=framework=IOKit");
+    println!("cargo:rustc-link-arg=-Wl,-weak-lIOReport");
     println!("cargo:rustc-link-lib=framework=AppKit");
     println!("cargo:rustc-link-lib=framework=QuartzCore");
 

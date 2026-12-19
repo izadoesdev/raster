@@ -29,10 +29,38 @@ pub struct Machine {
     pub cores: i32,
     pressure: u32,
     chip: [u8; 96],
+    pub hardware: Hardware,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Hardware {
+    pub gpu_memory: u64,
+    pub performance: u32,
+    pub efficiency: u32,
+    pub gpu_cores: u32,
+    pub mhz: [u32; 3],
+    pub max_mhz: [u32; 3],
+    pub celsius: [f32; 2],
+    gpu_name: [u8; 96],
+}
+
+impl Hardware {
+    pub fn gpu_name(&self) -> &str {
+        match std::str::from_utf8(&self.gpu_name)
+            .unwrap_or_default()
+            .trim_end_matches('\0')
+        {
+            "" => "—",
+            name => name,
+        }
+    }
 }
 
 unsafe extern "C" {
     fn raster_machine(machine: *mut Machine, summary: bool) -> bool;
+    fn raster_prepare_clocks();
+    fn raster_sensors(machine: *mut Machine, previous: u64);
     fn raster_gpu_times(
         context: *mut std::ffi::c_void,
         record: extern "C" fn(*mut std::ffi::c_void, i32, u64, u64),
@@ -629,7 +657,14 @@ impl Sample {
     }
 
     pub fn collect(previous: Option<&Self>) -> Result<Self, &'static str> {
-        Self::system(false)?.read_processes(previous, true, true, true)
+        // Subscribe before the first baseline so setup CPU time can't appear as a spike.
+        unsafe { raster_prepare_clocks() };
+        let mut sample = Self::system(false)?;
+        let baseline = previous
+            .filter(|s| sample.continuous(s))
+            .map_or(0, |s| s.machine.ticks);
+        unsafe { raster_sensors(&mut sample.machine, baseline) };
+        sample.read_processes(previous, true, true, true)
     }
 
     // A project snapshot needs working directories and footprints, not launch paths.
@@ -749,6 +784,7 @@ impl Sample {
             cores: s.cores,
             pressure: 0,
             chip: [0; 96],
+            hardware: unsafe { mem::zeroed() },
         };
         let mut processes = HashMap::with_capacity(s.processes.len());
         for (pid, Name(name), start, cpu_seconds, memory, disk, user) in s.processes {
@@ -1321,6 +1357,7 @@ mod tests {
         };
         let pid = std::process::id() as i32;
         let first = Sample::collect(None).unwrap();
+        assert_eq!(first.machine.hardware.mhz, [0; 3]);
         let started = cpu_clock();
         let memory = vec![0xabu8; 16 * 1024 * 1024];
         let now = Instant::now();
@@ -1337,6 +1374,15 @@ mod tests {
         );
         let report = second.report(Some(&first));
         std::hint::black_box(&memory);
+        let hardware = report.machine.hardware;
+        for (mhz, max) in hardware.mhz.into_iter().zip(hardware.max_mhz) {
+            assert!(mhz == 0 || (100..=max).contains(&mhz));
+        }
+        for celsius in hardware.celsius {
+            assert!(celsius == 0. || (10.0..130.0).contains(&celsius));
+        }
+        assert_eq!(hardware.gpu_name(), first.machine.hardware.gpu_name());
+        assert_eq!(hardware.max_mhz, first.machine.hardware.max_mhz);
         assert!(report.system.memory > 0 && report.system.memory <= report.machine.ram);
         assert!((0.0..=100.0).contains(&report.system.cpu.unwrap()));
         assert_eq!(
@@ -1363,5 +1409,8 @@ mod tests {
         );
         assert!((measured - elapsed).abs() < 0.08 && measured > 0.);
         assert!(growth > 12 * 1024 * 1024);
+        // Resuming without an interval must never reuse a clock reading.
+        let resumed = Sample::collect(None).unwrap();
+        assert_eq!(resumed.machine.hardware.mhz, [0; 3]);
     }
 }
