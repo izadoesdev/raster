@@ -121,7 +121,9 @@ Controls require a live local reading and a process that macOS lets you control.
 
 Click a graph to see which apps increased their usage most over the preceding 10 seconds, or less when fewer samples are available. Drag through history or use the arrow keys. Click **Live** to return. Click a card heading to sort the process list.
 
-The chart keeps the last 60 detailed readings for each device. When you switch devices, the chart shows a gap for the time away. Hiding or minimizing the window pauses per-app recording and refreshes the selected device’s CPU and memory in the menu bar every three seconds.
+The chart keeps the last 60 detailed readings for each device. When you switch devices, the chart shows a gap for the time away. You can leave the dashboard behind other windows and keep recording.
+
+Press **⌘M** or click the yellow button to minimize the front window. Hiding Raster or minimizing the dashboard pauses per-app recording. The menu bar still shows CPU and memory every three seconds. Click the reading to restore the dashboard. Minimizing just Keyboard Shortcuts keeps recording active. Press **⌘/** to bring it back.
 
 ## Connect a device
 

@@ -528,9 +528,13 @@ static const struct {
 
 static const size_t processKeyCount = sizeof processKeys / sizeof *processKeys;
 
+void raster_minimize(void) {
+    [NSApp.keyWindow performMiniaturize:nil];
+}
+
 void raster_shortcuts(void) {
     static NSPanel *panel;
-    if (panel.visible) { [panel orderOut:nil]; return; }
+    if (panel.visible && !panel.miniaturized) { [panel orderOut:nil]; return; }
     if (dashboard().attachedSheet) return;
     if (!panel) {
         NSGridView *grid = [NSGridView gridViewWithNumberOfColumns:2 rows:0];
@@ -574,9 +578,11 @@ void raster_shortcuts(void) {
         row(@"Browse history without a selection", @"←  /  →");
         row(@"Switch / add device", @"⌘D  /  ⇧⌘D");
         row(@"Toggle remote terminal", @"⌘J");
+        row(@"Minimize window", @"⌘M");
         NSSize size = grid.fittingSize;
         panel = [[NSPanel alloc] initWithContentRect:NSMakeRect(0, 0, size.width + 40, size.height + 32)
-            styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskUtilityWindow
+            styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable |
+                      NSWindowStyleMaskMiniaturizable | NSWindowStyleMaskUtilityWindow
             backing:NSBackingStoreBuffered defer:NO];
         panel.title = @"Keyboard Shortcuts";
         panel.releasedWhenClosed = NO;
@@ -586,6 +592,7 @@ void raster_shortcuts(void) {
         [panel.contentView addSubview:grid];
         [panel center];
     }
+    if (panel.miniaturized) [panel deminiaturize:nil];
     [panel makeKeyAndOrderFront:nil];
 }
 
@@ -1138,7 +1145,7 @@ void raster_readout(const char *value, double x, double y, double width, double 
         view.accessibilityElement = YES;
         view.accessibilityRole = NSAccessibilityGroupRole;
         view.accessibilityLabel = @"System usage";
-        view.accessibilityHelp = @"Command D switches devices. Command Shift D adds a device. Command J toggles the remote terminal. Command slash shows keyboard shortcuts. Command F searches. Tab and Shift Tab change the filter. Command 0 through 4 sorts available columns. Left and right browse history. Up and down select rows, then right expands and left collapses. Command click toggles a row. Shift selects a range. Command A selects all results. Return selects the first result or opens process actions. Command C copies selected process IDs. Command Delete asks to kill the selection. Space pauses or returns to live.";
+        view.accessibilityHelp = @"Command D switches devices. Command Shift D adds a device. Command J toggles the remote terminal. Command slash shows keyboard shortcuts. Command M minimizes the window. Command F searches. Tab and Shift Tab change the filter. Command 0 through 4 sorts available columns. Left and right browse history. Up and down select rows, then right expands and left collapses. Command click toggles a row. Shift selects a range. Command A selects all results. Return selects the first result or opens process actions. Command C copies selected process IDs. Command Delete asks to kill the selection. Space pauses or returns to live.";
     }
     if (!value) {
         if (items.count > next) [items removeObjectsInRange:NSMakeRange(next, items.count - next)];

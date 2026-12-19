@@ -2189,7 +2189,6 @@ impl Render for Raster {
             .whitespace_nowrap()
             .track_focus(&self.focus)
             .on_action(|_: &Close, _, cx| cx.hide())
-            .on_action(|_: &Minimize, w, _| w.minimize_window())
             .on_action(cx.listener(|v, _: &Find, _, cx| {
                 if v.terminal {
                     v.toggle_terminal(cx);
@@ -2297,6 +2296,7 @@ fn main() {
     Application::new().run(|cx: &mut App| {
         updates::init(cx);
         cx.on_action(|_: &Shortcuts, _| unsafe { graphics::raster_shortcuts() });
+        cx.on_action(|_: &Minimize, _| unsafe { graphics::raster_minimize() });
         cx.on_action(|_: &Quit, cx| cx.quit());
         cx.on_action(|_: &Hide, cx| cx.hide());
         cx.bind_keys([
