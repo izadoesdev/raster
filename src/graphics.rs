@@ -28,7 +28,7 @@ unsafe extern "C" {
     fn raster_terminal_frame(x: f64, y: f64, width: f64, height: f64);
     fn raster_status(device: *const libc::c_char, summary: *const libc::c_char);
     pub fn raster_reduce_motion() -> bool;
-    pub fn raster_menu_only() -> bool;
+    pub fn raster_dashboard_hidden() -> bool;
     pub fn raster_plot_slot(index: u32, fraction: f64) -> usize;
     fn raster_number(
         index: u32,

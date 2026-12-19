@@ -250,7 +250,7 @@ static NSWindow *dashboard(void) {
     return window;
 }
 
-bool raster_menu_only(void) {
+bool raster_dashboard_hidden(void) {
     NSWindow *window = dashboard();
     return NSApp.hidden || window.miniaturized || (window && !window.visible);
 }
@@ -576,6 +576,7 @@ void raster_shortcuts(void) {
         [grid rowAtIndex:grid.numberOfRows - 1].topPadding = 9;
         row(@"Pause or return to live", @"Space  /  ⌘P");
         row(@"Browse history without a selection", @"←  /  →");
+        row(@"Inspect peak CPU, memory, disk, network", @"⌥⌘1 – ⌥⌘4");
         row(@"Switch / add device", @"⌘D  /  ⇧⌘D");
         row(@"Toggle remote terminal", @"⌘J");
         row(@"Minimize window", @"⌘M");
@@ -1145,7 +1146,7 @@ void raster_readout(const char *value, double x, double y, double width, double 
         view.accessibilityElement = YES;
         view.accessibilityRole = NSAccessibilityGroupRole;
         view.accessibilityLabel = @"System usage";
-        view.accessibilityHelp = @"Command D switches devices. Command Shift D adds a device. Command J toggles the remote terminal. Command slash shows keyboard shortcuts. Command M minimizes the window. Command F searches. Tab and Shift Tab change the filter. Command 0 through 4 sorts available columns. Left and right browse history. Up and down select rows, then right expands and left collapses. Command click toggles a row. Shift selects a range. Command A selects all results. Return selects the first result or opens process actions. Command C copies selected process IDs. Command Delete asks to kill the selection. Space pauses or returns to live.";
+        view.accessibilityHelp = @"Command D switches devices. Command Shift D adds a device. Command J toggles the remote terminal. Command slash shows keyboard shortcuts. Command M minimizes the window. Command F searches. Tab and Shift Tab change the filter. Command 0 through 4 sorts available columns. Option Command 1 through 4 inspects chart peaks. Left and right browse history. Up and down select rows, then right expands and left collapses. Command click toggles a row. Shift selects a range. Command A selects all results. Return selects the first result or opens process actions. Command C copies selected process IDs. Command Delete asks to kill the selection. Space pauses or returns to live.";
     }
     if (!value) {
         if (items.count > next) [items removeObjectsInRange:NSMakeRange(next, items.count - next)];

@@ -73,7 +73,8 @@ limit. --limit all retains one reading per distinct group until the window ends.
 
 --since reads this user's running Raster desktop via a local socket. It makes
 no SSH connection. App totals are kept in memory while the dashboard monitors
-that device. Hiding, pausing or switching can leave gaps. Check complete,
+that device, even while hidden or minimized. Pausing, sleeping or switching
+devices can leave gaps. Check complete,
 first_timestamp, timestamp and peak_samples. Complete coverage needs continuous
 readings, at least one per second on average, with one second of tolerance at
 each end. Missing history is an error.

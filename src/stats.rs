@@ -592,10 +592,7 @@ impl Sample {
         Some(Self::system_only(m))
     }
 
-    pub fn collect(previous: Option<&Self>, summary: bool) -> Result<Self, &'static str> {
-        if summary {
-            return Self::system(true);
-        }
+    pub fn collect(previous: Option<&Self>) -> Result<Self, &'static str> {
         Self::system(false)?.read_processes(previous, true, true)
     }
 
@@ -1109,7 +1106,7 @@ mod tests {
         let mut stopped = false;
         let mut check =
             |pid, start| unsafe { raster_process_token(pid, start, &mut token, &mut stopped) };
-        let report = Sample::collect(None, false).unwrap().report(None);
+        let report = Sample::collect(None).unwrap().report(None);
         let row = report
             .groups
             .iter()
@@ -1151,12 +1148,12 @@ mod tests {
     }
 
     #[test]
-    fn menu_only_reads_mac_totals_without_application_data() {
+    fn system_queries_read_mac_totals_without_application_data() {
         // Exercise a burst of queries from several monitors sharing the same host.
-        let mut first = Sample::collect(None, true).unwrap();
+        let mut first = Sample::system(true).unwrap();
         for _ in 0..16 {
             std::thread::sleep(std::time::Duration::from_millis(35));
-            let second = Sample::collect(Some(&first), true).unwrap();
+            let second = Sample::system(true).unwrap();
             let report = second.report(Some(&first));
             assert!((0.0..=100.0).contains(&report.system.cpu.unwrap()));
             assert!(report.system.memory > 0 && report.machine.ram >= report.system.memory);
@@ -1185,14 +1182,14 @@ mod tests {
                 + secs(children.ru_stime)
         };
         let pid = std::process::id() as i32;
-        let first = Sample::collect(None, false).unwrap();
+        let first = Sample::collect(None).unwrap();
         let started = cpu_clock();
         let memory = vec![0xabu8; 16 * 1024 * 1024];
         let now = Instant::now();
         while now.elapsed().as_millis() < 350 {
             std::hint::spin_loop();
         }
-        let second = Sample::collect(Some(&first), false).unwrap();
+        let second = Sample::collect(Some(&first)).unwrap();
         let elapsed = cpu_clock() - started;
         assert!(
             !second

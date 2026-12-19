@@ -287,6 +287,17 @@ struct History {
 }
 
 impl History {
+    fn peak(&self, metric: Column) -> Option<usize> {
+        // On a plateau, inspect the first reading so the rise is still in the comparison.
+        self.frames
+            .iter()
+            .enumerate()
+            .rev()
+            .filter_map(|(i, r)| Some((i, metric.value(r.system)?)))
+            .max_by(|a, b| a.1.total_cmp(&b.1))
+            .map(|(i, _)| i)
+    }
+
     fn increases(&self, index: usize, metric: Column) -> Result<Increases, &'static str> {
         let current = &self.frames[index];
         let mut start = index;
@@ -430,7 +441,6 @@ struct Raster {
     history: History,
     archive: Option<cli::history::Archive>,
     sampling: Option<Task<()>>,
-    menu_only: bool,
     refreshing: bool,
     filter: Filter,
     query: String,
@@ -462,9 +472,8 @@ impl Raster {
             cx.hide();
             false
         });
-        cx.observe_window_activation(window, |v, w, cx| {
-            if w.is_window_active() && v.menu_only && v.sampling.is_some() {
-                v.start_sampling(cx);
+        cx.observe_window_activation(window, |_, w, cx| {
+            if w.is_window_active() {
                 cx.notify();
             }
         })
@@ -486,7 +495,6 @@ impl Raster {
                 .map_err(|error| eprintln!("Raster history: {error}"))
                 .ok(),
             sampling: Some(Self::sample(None, cx)),
-            menu_only: false,
             refreshing: false,
             filter: Filter::All,
             query: String::new(),
@@ -567,9 +575,8 @@ impl Raster {
     fn start_sampling(&mut self, cx: &mut Context<Self>) {
         self.error = None;
         self.refreshing = self.history.current().is_some();
-        self.menu_only = false;
         self.sampling = Some(Self::sample(self.device.clone(), cx));
-        self.menu_status(None);
+        self.menu_status();
     }
 
     fn sample(device: Option<remote::Device>, cx: &mut Context<Self>) -> Task<()> {
@@ -578,23 +585,10 @@ impl Raster {
             let mut session = None;
             let mut deadline = Instant::now();
             let mut retry = 2;
-            let mut was_hidden = false;
             loop {
-                let summary = unsafe { graphics::raster_menu_only() };
-                if was_hidden != summary {
-                    if view.update(cx, |v, _| v.menu_only = summary).is_err() {
-                        break;
-                    }
-                    if !summary {
-                        previous = None;
-                    }
-                    was_hidden = summary;
-                }
                 // Anchor readings to the same second grid even when macOS coalesces timers.
                 let now = Instant::now();
-                deadline = if summary {
-                    now + Duration::from_secs(3)
-                } else if previous.is_none() {
+                deadline = if previous.is_none() {
                     now + Duration::from_millis(400)
                 } else if now.saturating_duration_since(deadline) >= Duration::from_secs(1) {
                     now + Duration::from_secs(1)
@@ -612,12 +606,11 @@ impl Raster {
                     .spawn(async move {
                         let (connection, current) = match host {
                             Some(host) => {
-                                host.sample(connection, remote::Sampling::dashboard(summary))
-                                    .await?
+                                host.sample(connection, remote::Sampling::DASHBOARD).await?
                             }
                             None => (
                                 None,
-                                Sample::collect(baseline.as_ref(), summary)
+                                Sample::collect(baseline.as_ref())
                                     .map_err(remote::Failure::Retry)?,
                             ),
                         };
@@ -635,21 +628,16 @@ impl Raster {
                                 if report.system.cpu.is_some()
                                     && let Some(archive) = &v.archive
                                 {
-                                    archive.record(v.device.as_ref(), report.clone(), summary);
+                                    archive.record(v.device.as_ref(), report.clone());
                                 }
                                 previous = Some(sample);
-                                if summary {
-                                    v.error = None;
-                                    v.menu_status(Some(&report));
-                                    return;
-                                }
                                 if report.system.cpu.is_none() && v.history.current().is_some() {
                                     return;
                                 }
                                 v.refreshing = false;
                                 v.history.record(report);
                                 let recovered = v.error.take().is_some();
-                                v.menu_status(None);
+                                v.menu_status();
                                 if v.history.selected.is_none() {
                                     v.rebuild(false);
                                 } else if !recovered {
@@ -664,10 +652,13 @@ impl Raster {
                                     archive.clear(None);
                                 }
                                 v.error = Some(reason);
-                                v.menu_status(None);
+                                v.menu_status();
                             }
                         }
-                        cx.notify();
+                        // Keep row indices and selections in sync, but don't paint a hidden window.
+                        if !unsafe { graphics::raster_dashboard_hidden() } {
+                            cx.notify();
+                        }
                     })
                     .is_err()
                     || stopped
@@ -714,14 +705,16 @@ impl Raster {
         }
     }
 
-    fn menu_status(&self, summary: Option<&Report>) {
+    fn menu_status(&self) {
         let name = self.device.as_ref().map_or("Mac", |d| d.target.as_str());
-        let latest = summary
-            .or_else(|| self.history.incoming.back().map(Arc::as_ref))
-            .or_else(|| self.history.frames.back().map(Arc::as_ref));
+        let latest = self
+            .history
+            .incoming
+            .back()
+            .or_else(|| self.history.frames.back());
         if self.sampling.is_some()
             && self.error.is_none()
-            && (!self.refreshing || summary.is_some())
+            && !self.refreshing
             && let Some(r) = latest
             && let Some(cpu) = r.system.cpu
         {
@@ -775,11 +768,20 @@ impl Raster {
                 } else {
                     m.detail(r.system)
                 };
-                if !self.sortable(m) {
-                    format!("{meaning}\nDevice total only · Drag to rewind")
+                let hint = if self.sortable(m) {
+                    "Click to compare apps · Drag to rewind"
                 } else {
-                    format!("{meaning}\nClick a spike to compare apps · Drag to rewind")
+                    "Device total only · Drag to rewind"
+                };
+                let mut tip = format!("{meaning}\n{hint}");
+                if let Some(i) = self.history.peak(m) {
+                    let peak = &self.history.frames[i];
+                    let value = m.cell_text(peak.system, false);
+                    if let Some(time) = local_time(peak.timestamp) {
+                        write!(tip, "\n⌥-click for peak · {value} at {time}").unwrap();
+                    }
                 }
+                tip
             }
             (Detail::Cell(index, m), Some(r)) => {
                 let Some(&(i, j)) = self.rows.get(index) else {
@@ -1052,10 +1054,16 @@ impl Raster {
                 archive.clear(None);
             }
             self.error = None;
-            self.menu_status(None);
+            self.menu_status();
         }
         self.searching = false;
         cx.notify();
+    }
+
+    fn inspect_peak(&mut self, metric: Column, cx: &mut Context<Self>) {
+        if let Some(index) = self.history.peak(metric) {
+            self.inspect(metric, index, cx);
+        }
     }
 
     fn inspect(&mut self, metric: Column, index: usize, cx: &mut Context<Self>) {
@@ -1146,7 +1154,11 @@ impl Raster {
                 "backspace" if k.modifiers == Modifiers::command() => self.query.clear(),
                 "0" => return self.order(Column::Name, cx),
                 "1" | "2" | "3" | "4" => {
-                    return self.order(METRICS[k.key.as_bytes()[0] as usize - b'1' as usize], cx);
+                    let metric = METRICS[k.key.as_bytes()[0] as usize - b'1' as usize];
+                    if k.modifiers.alt && !k.modifiers.shift && !k.modifiers.control {
+                        return self.inspect_peak(metric, cx);
+                    }
+                    return self.order(metric, cx);
                 }
                 _ => return,
             }
@@ -1475,7 +1487,9 @@ impl Raster {
                     .border_color(rgb(if active { color } else { 0x4a4b50 }))
             })
             .on_click(cx.listener(move |v, event: &ClickEvent, window, cx| {
-                if v.history.frames.len() > 1
+                if event.modifiers().alt {
+                    v.inspect_peak(metric, cx);
+                } else if v.history.frames.len() > 1
                     && event
                         .mouse_position()
                         .is_some_and(|p| plot.bounds.get().contains(&p))
@@ -2616,6 +2630,27 @@ mod tests {
                 .groups
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn peak_finds_the_start_of_a_spike_and_skips_missing_readings() {
+        let mut history = History::default();
+        assert_eq!(history.peak(Column::Cpu), None);
+        for (i, used) in [100, 200, 1200, 1200, 200].into_iter().enumerate() {
+            let t = i as u64 + 2;
+            let mut r = reading(t, used).report(Some(&reading(t - 1, 100)));
+            r.system.memory = used;
+            history.record(r.into());
+        }
+        let index = history.peak(Column::Memory).unwrap();
+        assert_eq!(index, 2);
+        assert_eq!(
+            history.increases(index, Column::Memory).unwrap().groups[0],
+            ("build".into(), 1100.)
+        );
+        assert_eq!(history.peak(Column::Network), None);
+        Arc::get_mut(&mut history.frames[0]).unwrap().system.cpu = None;
+        assert_eq!(history.peak(Column::Cpu), Some(1));
     }
 
     #[test]

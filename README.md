@@ -43,7 +43,7 @@ Use `--fields` for small JSON responses. The two memory examples above need only
 
 On macOS 26 Raster reads per-process traffic from the kernel's [network statistics interface](https://github.com/apple-oss-distributions/xnu/blob/main/bsd/net/ntstat.h). This interface is private. Other versions, denied access, incomplete reads and unfamiliar record layouts use `nettop` instead. Both paths exclude loopback traffic.
 
-Single system, app and process queries automatically use the dashboard's latest reading for that device if its timestamp is in the current or previous second. This also works over SSH without another remote command. When the dashboard is hidden, only basic CPU, memory and core totals can be reused. Otherwise Raster samples live. The running app can read local memory and core counts even while monitoring another device. Use `--fresh` right after starting a workload or when comparing two snapshots.
+Single system, app and process queries automatically use the dashboard's latest reading for that device if its timestamp is in the current or previous second. This also works over SSH without another remote command. Hidden and minimized dashboards supply the same readings. If no recent reading matches, Raster samples live. The running app can read local memory and core counts even while monitoring another device. Use `--fresh` right after starting a workload or when comparing two snapshots.
 
 `raster status --all --fields cpu_pct,memory_bytes` contacts this Mac and every saved SSH target in parallel. It prints one JSON object per device and exits with status 1 if any device failed. Check each line for `error`. Use `raster devices` to list saved targets offline.
 
@@ -57,7 +57,7 @@ raster top --since 5m --fields name,cpu_pct,peak_at --limit 3
 
 The desktop keeps up to five minutes of app totals in memory. Only this Mac's current user can query them through the local socket. Add `--device NAME` to read a device you monitored earlier without reconnecting. Quitting clears the readings.
 
-Check `complete` before drawing conclusions. Starting late, hiding the app, switching devices or pausing can leave gaps. The response includes the first and last timestamps and the number of readings. A window with no readings returns an error. Use live sampling for individual processes and projects.
+Check `complete` before drawing conclusions. Starting late, sleeping, switching devices, pausing or losing the connection can leave gaps. The response includes the first and last timestamps and the number of readings. A window with no readings returns an error. Use live sampling for individual processes and projects.
 
 ### Compare snapshots and check a memory budget
 
@@ -121,9 +121,11 @@ Controls require a live local reading and a process that macOS lets you control.
 
 Click a graph to see which apps increased their usage most over the preceding 10 seconds, or less when fewer samples are available. Drag through history or use the arrow keys. Click **Live** to return. Click a card heading to sort the process list.
 
-The chart keeps the last 60 detailed readings for each device. When you switch devices, the chart shows a gap for the time away. You can leave the dashboard behind other windows and keep recording.
+**Option-click** a chart to jump to its highest reading. **⌥⌘1–4** jump to the CPU, memory, disk and network peaks. If several readings tie, Raster selects the first so you can see the rise.
 
-Press **⌘M** or click the yellow button to minimize the front window. Hiding Raster or minimizing the dashboard pauses per-app recording. The menu bar still shows CPU and memory every three seconds. Click the reading to restore the dashboard. Minimizing just Keyboard Shortcuts keeps recording active. Press **⌘/** to bring it back.
+Raster keeps recording the selected device once a second when you minimize the dashboard (**⌘M**), hide Raster (**⌘H**) or close the window (**⌘W**). Click the menu bar reading to bring it back. **⌘/** restores Keyboard Shortcuts.
+
+The charts keep 60 detailed readings per device. The CLI keeps five minutes of app totals in memory. Switching devices leaves a gap on the previous device. Press **⌘P** while live to pause recording. Quitting clears the history.
 
 ## Connect a device
 

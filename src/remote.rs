@@ -43,15 +43,13 @@ pub struct Sampling {
 }
 
 impl Sampling {
-    pub fn dashboard(summary: bool) -> Self {
-        Self {
-            mode: Mode::Stream,
-            summary,
-            disk: !summary,
-            network: !summary,
-            process_io: !summary,
-        }
-    }
+    pub const DASHBOARD: Self = Self {
+        mode: Mode::Stream,
+        summary: false,
+        disk: true,
+        network: true,
+        process_io: true,
+    };
 }
 
 // Parse a destination, never a command line. Let OpenSSH resolve aliases and keys.

@@ -18,7 +18,7 @@ use std::{
 const SECONDS: i64 = 300;
 const MAX_REQUEST: u64 = 65536;
 const NO_DATA: &str =
-    "No app readings in this window. Show the Raster dashboard on this device to collect readings";
+    "No app readings in this window. Make sure Raster is monitoring this device and isn't paused";
 
 pub(super) fn seconds(value: &str) -> Result<usize> {
     let (n, scale) = if let Some(n) = value.strip_suffix('m') {
@@ -135,7 +135,6 @@ pub(crate) fn host(device: Option<&Device>) -> Host {
 struct Reading {
     host: Host,
     report: Arc<Report>,
-    summary: bool,
 }
 
 #[derive(Default)]
@@ -205,21 +204,15 @@ impl Archive {
         Ok(archive)
     }
 
-    pub(crate) fn record(&self, device: Option<&Device>, report: Arc<Report>, summary: bool) {
+    pub(crate) fn record(&self, device: Option<&Device>, report: Arc<Report>) {
         let mut store = self.0.lock().unwrap();
         let host = host(device);
         let cutoff = report.timestamp - SECONDS;
         store
             .logs
             .retain(|_, log| log.times.back().is_some_and(|&(t, _)| t >= cutoff));
-        if !summary {
-            store.logs.entry(host.clone()).or_default().record(&report);
-        }
-        store.reading = Some(Reading {
-            host,
-            report,
-            summary,
-        });
+        store.logs.entry(host.clone()).or_default().record(&report);
+        store.reading = Some(Reading { host, report });
     }
 
     pub(crate) fn clear(&self, forget: Option<&Device>) {
@@ -236,9 +229,7 @@ impl Archive {
         }
         let reading = self.0.lock().unwrap().reading.clone();
         let Some(reading) = reading.filter(|r| {
-            r.host == host(q.device.as_ref())
-                && (!r.summary || q.summary_only())
-                && (now - 1..=now).contains(&r.report.timestamp)
+            r.host == host(q.device.as_ref()) && (now - 1..=now).contains(&r.report.timestamp)
         }) else {
             // Local memory and capacity remain available while monitoring another device.
             if q.device.is_none() && q.summary_only() && !q.needs(Column::Cpu) {
@@ -422,48 +413,58 @@ fn session_recovers_between_requests_without_running_live_commands() {
 
 #[test]
 fn peaks_expire_and_never_bridge_an_unobserved_interval() {
-    use crate::Sample;
     use serde_json::{Value, json};
-    let mut log = Log::default();
+    let archive = Archive::default();
     let mut prev = None;
-    let mut record = |t: i64, mem: u64, log: &mut Log| {
+    let mut record = |t: i64, mem: u64| {
         let mut processes = vec![json!([1, "steady", 1, 0, 100, null, true])];
         if mem > 0 {
             processes.push(json!([2, "worker", 2, 0, mem, null, true]));
         }
         let raw = json!({"cpu":[t,t], "cores":2, "uptime":t, "ram":8192,"used":4096,"processes":processes});
-        let sample = Sample::remote(raw.to_string().as_bytes()).unwrap();
-        let mut r = sample.report(prev.as_ref());
-        r.timestamp = t;
-        log.record(&r);
+        let mut sample = Sample::remote(raw.to_string().as_bytes()).unwrap();
+        sample.timestamp = t;
+        archive.record(None, sample.report(prev.as_ref()).into());
         prev = Some(sample);
     };
-    let query = |log: &Log, now, since| -> Result<Value> {
+    let query = |now, since| -> Result<Value> {
         let q = Query::parse(
             true,
             &["--since", since, "--fields", "name,memory_bytes,peak_at"],
         )?;
         let mut out = vec![];
-        log.answer(q, now, &mut out)?;
+        archive.0.lock().unwrap().logs[&None].answer(q, now, &mut out)?;
         Ok(serde_json::from_slice(&out)?)
     };
-    record(10, 500, &mut log);
+    record(10, 500);
     for t in 11..=310 {
-        record(t, 0, &mut log);
+        record(t, 0);
     }
-    let all = query(&log, 310, "5m").unwrap();
+    let all = query(310, "5m").unwrap();
     assert_eq!(all["complete"], true);
+    assert_eq!(all["peak_samples"], 301);
     assert_eq!(all["rows"][0]["name"], "worker");
     assert_eq!(all["rows"][0]["peak_at"], 10);
-    assert_eq!(log.apps["user/steady"].len(), 2);
-    let short = query(&log, 310, "5s").unwrap();
+    assert_eq!(
+        archive.0.lock().unwrap().logs[&None].apps["user/steady"].len(),
+        2
+    );
+    let short = query(310, "5s").unwrap();
     assert_eq!(short["rows"][0]["peak_at"], 305);
-    record(319, 0, &mut log);
-    assert_eq!(log.apps.len(), 1);
-    assert_eq!(query(&log, 319, "15s").unwrap()["complete"], false);
-    assert!(query(&log, 400, "1m").is_err());
-    record(1, 0, &mut log);
-    assert_eq!(query(&log, 1, "1m").unwrap()["peak_samples"], 1);
+    archive.clear(None);
+    assert!(query(318, "5s").is_err());
+    for t in 319..=324 {
+        record(t, 0);
+    }
+    assert_eq!(
+        query(324, "5m").unwrap()["rows"].as_array().unwrap().len(),
+        1
+    );
+    assert_eq!(query(324, "15s").unwrap()["complete"], false);
+    assert_eq!(query(324, "5s").unwrap()["complete"], true);
+    assert!(query(400, "1m").is_err());
+    record(1, 0);
+    assert_eq!(query(1, "1m").unwrap()["peak_samples"], 1);
 }
 
 #[test]
@@ -480,7 +481,6 @@ fn snapshots_only_reuse_compatible_readings_from_the_same_device() {
     };
     let (old, new) = (sample(10), sample(11));
     let report = Arc::new(new.report(Some(&old)));
-    let record = |summary| archive.record(Some(&dev), report.clone(), summary);
     let query = |top, now, args: &[&str]| -> Result<Value> {
         let mut out = Vec::new();
         archive.snapshot(&Query::parse(top, args)?, now, &mut out)?;
@@ -493,7 +493,7 @@ fn snapshots_only_reuse_compatible_readings_from_the_same_device() {
         "memory_bytes,processes",
     ];
     let system = &["--device", "linux:example", "--fields", "cpu_pct"];
-    record(false);
+    archive.record(Some(&dev), report.clone());
     let req = b"status\0--fields\0cores,memory_total_bytes\0";
     assert!(archive.reply(&req[..req.len() - 1]).is_err());
     assert!(archive.reply(&b"status\0--since\x005s\0"[..]).is_err());
@@ -506,12 +506,8 @@ fn snapshots_only_reuse_compatible_readings_from_the_same_device() {
         query(true, 12, apps).unwrap()["rows"],
         json!([{"memory_bytes":800,"processes":2}])
     );
-    let pids = query(
-        true,
-        11,
-        &["--device", "linux:example", "--fields", "pid,cpu_pct"],
-    )
-    .unwrap();
+    let processes = &["--device", "linux:example", "--fields", "pid,cpu_pct"];
+    let pids = query(true, 11, processes).unwrap();
     assert_eq!(pids["rows"][0]["pid"], 1);
     assert_eq!(pids["rows"][0]["cpu_pct"], 50.);
     for t in [10, 13] {
@@ -528,20 +524,14 @@ fn snapshots_only_reuse_compatible_readings_from_the_same_device() {
     ] {
         assert!(query(true, 11, args).is_err());
     }
-    record(true);
-    assert!(query(true, 11, apps).is_err());
-    assert!(
-        query(
-            false,
-            11,
-            &["--device", "linux:example", "--fields", "disk_free_bytes"]
-        )
-        .is_err()
-    );
     assert_eq!(query(false, 11, system).unwrap()["system"]["cpu_pct"], 50.);
     archive.clear(None);
     assert!(query(false, 11, system).is_err());
-    archive.record(None, report.clone(), false);
+    assert!(query(true, 11, apps).is_err());
+    assert!(query(true, 11, processes).is_err());
+    archive.record(Some(&dev), sample(12).report(Some(&new)).into());
+    assert_eq!(query(true, 12, processes).unwrap()["timestamp"], 12);
+    archive.record(None, report);
     assert!(query(true, 11, &["--fields", "name,rx_bps"]).is_err());
     assert!(
         query(
@@ -561,9 +551,10 @@ fn snapshots_only_reuse_compatible_readings_from_the_same_device() {
         query(false, 13, memory).unwrap()["system"]["memory_bytes"],
         4096
     );
-    // A hidden dashboard collects summaries only. Its five-minute log still expires.
-    for (time, kept) in [(11 + SECONDS, true), (12 + SECONDS, false)] {
-        archive.record(None, sample(time).report(None).into(), true);
-        assert_eq!(archive.0.lock().unwrap().logs.contains_key(&None), kept);
+    // Sampling this Mac must not retain the previous device's history forever.
+    for (time, kept) in [(12 + SECONDS, true), (13 + SECONDS, false)] {
+        archive.record(None, sample(time).report(None).into());
+        let store = archive.0.lock().unwrap();
+        assert_eq!(store.logs.contains_key(&host(Some(&dev))), kept);
     }
 }
