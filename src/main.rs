@@ -775,10 +775,16 @@ impl Raster {
                 let p = j.map(|n| &g.members[n]);
                 if m == Column::Name {
                     if p.is_none() && g.members.len() > 1 {
-                        return format!("{}  ·  {} processes", g.name(), g.members.len());
+                        let mut label = format!("{}  ·  {} processes", g.name(), g.members.len());
+                        let stopped = g.members.iter().filter(|p| p.stopped).count();
+                        if stopped > 0 {
+                            write!(label, "  ·  {stopped} suspended").unwrap();
+                        }
+                        return label;
                     }
                     let p = p.unwrap_or(&g.members[0]);
-                    return format!("{}  ·  PID {}", p.name(), p.pid);
+                    let state = if p.stopped { "  ·  Suspended" } else { "" };
+                    return format!("{}  ·  PID {}{state}", p.name(), p.pid);
                 }
                 if self.device.is_some() && m == Column::Memory {
                     return "Resident memory · shared pages may count in multiple processes".into();
@@ -870,6 +876,56 @@ impl Raster {
             .is_some_and(|(key, pid)| key == &group.key && *pid == child.map(|p| p.pid))
     }
 
+    fn toggle_group(&mut self, key: Arc<str>, expanded: bool, cx: &mut Context<Self>) {
+        self.searching = false;
+        self.cursor = None;
+        self.expanded.insert(key, !expanded);
+        self.rebuild(false);
+        cx.notify();
+    }
+
+    fn row_menu(
+        &mut self,
+        report: Arc<Report>,
+        (i, j): (usize, Option<usize>),
+        expanded: bool,
+        position: Point<Pixels>,
+        cx: &mut Context<Self>,
+    ) {
+        if !self
+            .history
+            .frames
+            .iter()
+            .any(|frame| Arc::ptr_eq(frame, &report))
+        {
+            return;
+        }
+        let group = &report.groups[i];
+        self.cursor = Some((group.key.clone(), j.map(|n| group.members[n].pid)));
+        self.searching = false;
+        cx.notify();
+        let local = self.device.is_none();
+        let live = self.history.selected.is_none()
+            && self.sampling.is_some()
+            && !self.refreshing
+            && self.error.is_none();
+        // Keep the painted row while the live list resorts underneath AppKit's menu.
+        cx.spawn(async move |view, cx| {
+            let group = &report.groups[i];
+            if graphics::process_menu(group, j, expanded, local, live, position) {
+                let _ = view.update(cx, |v, cx| v.toggle_group(group.key.clone(), expanded, cx));
+            }
+        })
+        .detach();
+    }
+
+    fn selected_index(&self, report: &Report) -> Option<usize> {
+        self.rows.iter().position(|&(i, j)| {
+            let g = &report.groups[i];
+            self.selected(g, j.map(|n| &g.members[n]))
+        })
+    }
+
     fn navigate(&mut self, key: &str, cx: &mut Context<Self>) {
         let Some(r) = self.history.current() else {
             return;
@@ -877,10 +933,7 @@ impl Raster {
         if self.rows.is_empty() {
             return;
         }
-        let current = self.rows.iter().position(|&(i, j)| {
-            let g = &r.groups[i];
-            self.selected(g, j.map(|n| &g.members[n]))
-        });
+        let current = self.selected_index(r);
         let mut index = match (key, current) {
             ("down", Some(i)) => (i + 1).min(self.rows.len() - 1),
             ("up", Some(i)) => i.saturating_sub(1),
@@ -990,7 +1043,7 @@ impl Raster {
         }
     }
 
-    fn key(&mut self, e: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+    fn key(&mut self, e: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         if self.terminal {
             return;
         }
@@ -1034,6 +1087,22 @@ impl Raster {
                 "escape" => {
                     self.query.clear();
                     self.searching = false;
+                }
+                "f10" if k.modifiers.shift && !self.searching => {
+                    let Some(report) = self.history.frames.get(self.history.index()) else {
+                        return;
+                    };
+                    if let Some(index) = self.selected_index(report) {
+                        let size = window.viewport_size();
+                        self.row_menu(
+                            report.clone(),
+                            self.rows[index],
+                            self.expanded_at(index),
+                            point(size.width / 2., size.height / 2.),
+                            cx,
+                        );
+                    }
+                    return;
                 }
                 "enter" => self.searching = false,
                 "up" | "down" => return self.navigate(&k.key, cx),
@@ -1677,6 +1746,12 @@ impl Raster {
             }))
     }
 
+    fn expanded_at(&self, index: usize) -> bool {
+        self.rows
+            .get(index + 1)
+            .is_some_and(|(i, j)| *i == self.rows[index].0 && j.is_some())
+    }
+
     fn row(
         &self,
         index: usize,
@@ -1687,12 +1762,12 @@ impl Raster {
         cx: &mut Context<Self>,
     ) -> Div {
         let (group_index, child_index) = self.rows[index];
-        let group = &self.history.current().unwrap().groups[group_index];
+        let report = &self.history.frames[self.history.index()];
+        let group = &report.groups[group_index];
+        let report = report.clone();
         let child = child_index.map(|j| &group.members[j]);
-        let expanded = self
-            .rows
-            .get(index + 1)
-            .is_some_and(|(i, j)| *i == group_index && j.is_some());
+        let expanded = self.expanded_at(index);
+        let stopped = child.map_or_else(|| group.members.iter().any(|p| p.stopped), |p| p.stopped);
         let multi = group.members.len() > 1 && child.is_none();
         let name = child.map_or_else(|| group.name(), |p| p.name());
         let usage = child.map_or(group.usage, |p| p.usage);
@@ -1755,7 +1830,7 @@ impl Raster {
             )
             .when(child.is_none(), |d| {
                 d.child(if key.ends_with(".app") && key.starts_with('/') {
-                    self.icons.get(&key, 21., 0)
+                    self.icons.app(&key, window, cx)
                 } else {
                     line().size(px(21.)).flex_none().justify_center().child(
                         line()
@@ -1781,6 +1856,9 @@ impl Raster {
                     })
                     .child(SharedString::new(name)),
             )
+            .when(stopped, |d| {
+                d.child(self.icons.get("pause.circle.fill", 14., 0xffc170))
+            })
             .when(multi || child.is_some() || self.device.is_some(), |d| {
                 let count = if multi {
                     group.members.len().to_string()
@@ -1807,13 +1885,21 @@ impl Raster {
             .when(multi && expanded, |d| d.bg(rgb(0x202126)))
             .hover(|s| s.bg(rgb(0x24262a)))
             .when(selected, |d| d.bg(rgb(0x233550)))
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |v, e: &MouseDownEvent, _, cx| {
+                    v.row_menu(
+                        report.clone(),
+                        (group_index, child_index),
+                        expanded,
+                        e.position,
+                        cx,
+                    );
+                }),
+            )
             .when(multi, |d| {
                 d.cursor_pointer().on_click(cx.listener(move |v, _, _, cx| {
-                    v.searching = false;
-                    v.cursor = None;
-                    v.expanded.insert(key.clone(), !expanded);
-                    v.rebuild(false);
-                    cx.notify();
+                    v.toggle_group(key.clone(), expanded, cx);
                 }))
             })
             .child(

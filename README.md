@@ -92,6 +92,14 @@ raster top --sort memory --delta 10 --above 128MiB --watch
 
 Only redirected traces write readings to disk. They can include private names and project paths. The project view reads local working directories on request and checks for a `.git` file or directory. It omits processes outside a checkout or with inaccessible directories.
 
+## Control a process
+
+Right-click a row, Control-click it, or select it with the arrow keys and press **Shift-F10**. Copy the PID or path, show the file in Finder, or bring an app to the front. An app’s controls target its main process only. Expand the row to choose a helper or distinguish processes with the same name.
+
+**Suspend** stops execution without freeing memory. A pause icon marks suspended processes and their groups. Choose **Resume** to continue. **Terminate** requests an exit and **Kill** stops the process immediately. Both ask for confirmation because unsaved work can be lost.
+
+Controls require a live local reading and a process that macOS lets you control. Raster checks the process identity again when delivering a signal. Historical readings, remote devices and Macs without identity-checked signals remain read-only.
+
 ## Inspect a spike
 
 Click a graph to see which apps increased their usage most over the preceding 10 seconds, or less when fewer samples are available. Drag through history or use the arrow keys. Click **Live** to return. Click a card heading to sort the process list.

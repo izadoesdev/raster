@@ -100,7 +100,9 @@ impl Usage {
 
 pub struct Process {
     pub pid: i32,
-    path: Arc<str>,
+    pub start: u64,
+    pub stopped: bool,
+    pub path: Arc<str>,
     pub usage: Usage,
 }
 
@@ -184,9 +186,9 @@ impl Group {
         }
     }
 
-    fn add(&mut self, pid: i32, path: Arc<str>, usage: Usage) {
-        self.usage.add(usage);
-        self.members.push(Process { pid, path, usage });
+    fn add(&mut self, process: Process) {
+        self.usage.add(process.usage);
+        self.members.push(process);
     }
 
     pub fn name(&self) -> &str {
@@ -209,6 +211,7 @@ pub struct Report {
 }
 
 struct Counters {
+    stopped: bool,
     remote_user: Option<bool>,
     path: Arc<str>,
     executable: Option<Arc<str>>,
@@ -309,6 +312,7 @@ fn rusage(pid: i32) -> Option<libc::rusage_info_v2> {
 fn native_counters(
     pid: i32,
     parent: i32,
+    stopped: bool,
     path: Arc<str>,
     executable: Option<Arc<str>>,
     r: libc::rusage_info_v2,
@@ -320,6 +324,7 @@ fn native_counters(
         ticks += r.ri_child_user_time + r.ri_child_system_time;
     }
     Counters {
+        stopped,
         remote_user: None,
         coalition: if path.is_empty() {
             None
@@ -348,6 +353,7 @@ fn read_process(line: &str, scale: f64, previous: Option<&Sample>) -> Option<(i3
     let parent: i32 = next()?.parse().ok()?;
     let rss: u64 = next()?.parse().ok()?;
     let time = next()?;
+    let stopped = next()?.starts_with('T');
     if parent == std::process::id() as i32 && matches!(rest.trim_end(), "/bin/ps" | "ps") {
         return None;
     }
@@ -370,13 +376,17 @@ fn read_process(line: &str, scale: f64, previous: Option<&Sample>) -> Option<(i3
     let path = shared_path(name, known);
     let physical = physical.as_deref().map(|s| shared_path(s, Some(&path)));
     if let Some(r) = usage {
-        return Some((pid, native_counters(pid, parent, path, physical, r, scale)));
+        return Some((
+            pid,
+            native_counters(pid, parent, stopped, path, physical, r, scale),
+        ));
     }
     // macOS restricts other users' task counters. ps still exposes CPU time and RSS.
     let (min, sec) = time.split_once(':')?;
     Some((
         pid,
         Counters {
+            stopped,
             remote_user: None,
             path,
             executable: physical,
@@ -408,6 +418,7 @@ fn refresh(pid: i32, old: &Counters, scale: f64) -> Option<Counters> {
         native_counters(
             pid,
             b.pbsi_ppid as i32,
+            b.pbsi_status == libc::SSTOP,
             old.path.clone(),
             old.executable.clone(),
             r,
@@ -447,7 +458,7 @@ fn processes(
         for pid in ids.into_iter().filter(|pid| *pid > 0) {
             let current = if let Some(path) = &unnamed {
                 // PID-only memory queries need ps only for protected processes.
-                rusage(pid).map(|r| native_counters(pid, 0, path.clone(), None, r, scale))
+                rusage(pid).map(|r| native_counters(pid, 0, false, path.clone(), None, r, scale))
             } else if pid == std::process::id() as i32 {
                 // Read our own child CPU time at the same point after ps each interval.
                 None
@@ -476,7 +487,7 @@ fn processes(
     let name = if paths { "comm=" } else { "ucomm=" };
     let list = command
         .env("LC_ALL", "C")
-        .args(["-o", "pid=,ppid=,rss=,time=", "-o", name])
+        .args(["-o", "pid=,ppid=,rss=,time=,state=", "-o", name])
         .output();
     if let Ok(output) = list
         && output.status.success()
@@ -604,7 +615,13 @@ impl Sample {
                 memory: rusage(pid)?.ri_phys_footprint,
                 ..Usage::default()
             };
-            group.add(pid, group.key.clone(), usage);
+            group.add(Process {
+                pid,
+                start: 0,
+                stopped: false,
+                path: group.key.clone(),
+                usage,
+            });
             report.count += 1;
         }
         Some(report)
@@ -710,6 +727,7 @@ impl Sample {
             // Keep services separate from login processes sharing an executable name.
             let path = format!("{}/{name}", if user { "user" } else { "system" });
             let process = Counters {
+                stopped: false,
                 path: path.into(),
                 remote_user: Some(user),
                 start,
@@ -843,7 +861,13 @@ impl Sample {
                     }
                 }
             }
-            group.add(pid, p.path.clone(), usage);
+            group.add(Process {
+                pid,
+                start: p.start,
+                stopped: p.stopped,
+                path: p.path.clone(),
+                usage,
+            });
         }
         Report {
             timestamp: self.timestamp,
@@ -964,6 +988,7 @@ mod tests {
     #[test]
     fn installed_app_groups_helpers_and_child_tools_once() {
         let process = |parent, path: &str| Counters {
+            stopped: false,
             remote_user: None,
             parent,
             path: path.into(),
@@ -1069,9 +1094,46 @@ mod tests {
     }
 
     #[test]
+    fn row_actions_require_the_original_live_process() {
+        unsafe extern "C" {
+            fn raster_process_token(
+                pid: i32,
+                start: u64,
+                token: *mut [u32; 8],
+                stopped: *mut bool,
+            ) -> i32;
+        }
+        let mut child = Command::new("/bin/sleep").arg("10").spawn().unwrap();
+        let pid = child.id() as i32;
+        let mut token = [0; 8];
+        let mut stopped = false;
+        let mut check =
+            |pid, start| unsafe { raster_process_token(pid, start, &mut token, &mut stopped) };
+        let report = Sample::collect(None, false).unwrap().report(None);
+        let row = report
+            .groups
+            .iter()
+            .flat_map(|g| &g.members)
+            .find(|p| p.pid == pid)
+            .unwrap();
+        let valid = check(pid, row.start);
+        let stale = check(pid, row.start + 1);
+        child.kill().unwrap();
+        child.wait().unwrap();
+        if valid == libc::ENOTSUP {
+            return;
+        }
+        assert_eq!(valid, 0);
+        assert_eq!(stale, libc::ESRCH);
+        assert_eq!(check(pid, row.start), libc::ESRCH);
+        assert_eq!(check(std::process::id() as i32, row.start), libc::EPERM);
+        assert_eq!(check(1, row.start), libc::EPERM);
+    }
+
+    #[test]
     fn refresh_rejects_reused_pids_and_changed_executables() {
         let pid = std::process::id() as i32;
-        let line = format!("{pid} 1 0 0:00 /launch path");
+        let line = format!("{pid} 1 0 0:00 S /launch path");
         let (_, mut old) = read_process(&line, 1., None).unwrap();
         let current = refresh(pid, &old, 1.).unwrap();
         assert!(Arc::ptr_eq(&current.path, &old.path));

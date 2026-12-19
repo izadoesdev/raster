@@ -2,7 +2,23 @@ use gpui::{prelude::*, *};
 use image::{Frame, RgbaImage};
 use std::{cell::RefCell, collections::HashMap, ffi::CString, sync::Arc, time::Instant};
 
+#[repr(C)]
+struct MenuProcess {
+    pid: i32,
+    start: u64,
+}
+
 unsafe extern "C" {
+    fn raster_process_menu(
+        name: *const libc::c_char,
+        path: *const libc::c_char,
+        members: *const MenuProcess,
+        count: usize,
+        expanded: bool,
+        live: bool,
+        x: f64,
+        y: f64,
+    ) -> bool;
     fn raster_terminal_frame(x: f64, y: f64, width: f64, height: f64);
     fn raster_status(device: *const libc::c_char, summary: *const libc::c_char);
     pub fn raster_reduce_motion() -> bool;
@@ -55,6 +71,44 @@ pub fn terminal() -> impl IntoElement {
         .child(native_canvas(|x, y, w, h| unsafe { raster_terminal_frame(x, y, w, h) }).size_full())
 }
 
+pub fn process_menu(
+    group: &crate::stats::Group,
+    child: Option<usize>,
+    expanded: bool,
+    local: bool,
+    live: bool,
+    position: Point<Pixels>,
+) -> bool {
+    let (name, path, processes) = if let Some(i) = child {
+        let p = &group.members[i];
+        (p.name(), &p.path, std::slice::from_ref(p))
+    } else {
+        (group.name(), &group.key, group.members.as_slice())
+    };
+    let members: Vec<_> = processes
+        .iter()
+        .map(|p| MenuProcess {
+            pid: p.pid,
+            start: p.start,
+        })
+        .collect();
+    let name = CString::new(name).unwrap_or_default();
+    // Remote names and PIDs must never be resolved on this Mac.
+    let path = local.then(|| CString::new(path.as_ref()).unwrap_or_default());
+    unsafe {
+        raster_process_menu(
+            name.as_ptr(),
+            path.as_ref().map_or(std::ptr::null(), |s| s.as_ptr()),
+            members.as_ptr(),
+            members.len(),
+            expanded,
+            live,
+            position.x.into(),
+            position.y.into(),
+        )
+    }
+}
+
 pub fn menu_status(device: &str, summary: &str) {
     let name = CString::new(device).unwrap_or_default();
     let brief = CString::new(summary).unwrap_or_default();
@@ -74,30 +128,54 @@ pub fn readout(value: Option<String>) -> impl IntoElement {
     .size_full()
 }
 
+fn load_icon(key: &str, tint: u32) -> Arc<RenderImage> {
+    let mut pixels = RgbaImage::new(64, 64);
+    if let Ok(name) = CString::new(key) {
+        unsafe {
+            raster_icon(name.as_ptr(), pixels.as_mut_ptr(), 64);
+        }
+    }
+    if tint != 0 {
+        for p in pixels.pixels_mut() {
+            p.0 = [tint as u8, (tint >> 8) as u8, (tint >> 16) as u8, p.0[3]];
+        }
+    }
+    Arc::new(RenderImage::new([Frame::new(pixels)]))
+}
+
+// Launch Services can block on a bundle's filesystem. Load only file icons off-thread.
+struct AppIcon;
+impl Asset for AppIcon {
+    type Source = Arc<str>;
+    type Output = Arc<RenderImage>;
+
+    fn load(path: Arc<str>, _: &mut App) -> impl Future<Output = Self::Output> + Send + 'static {
+        async move { load_icon(&path, 0) }
+    }
+}
+
 #[derive(Default)]
 pub struct Icons(RefCell<HashMap<(SharedString, u32), Arc<RenderImage>>>);
 
 impl Icons {
+    pub fn app(&self, path: &Arc<str>, window: &mut Window, cx: &mut App) -> Div {
+        match window.use_asset::<AppIcon>(path, cx) {
+            Some(image) => Self::paint(image, 21.),
+            None => self.get("app.dashed", 21., crate::MUTED),
+        }
+    }
+
     pub fn get(&self, key: impl Into<SharedString>, side: f32, tint: u32) -> Div {
-        let mut cache = self.0.borrow_mut();
-        let image = cache
+        let image = self
+            .0
+            .borrow_mut()
             .entry((key.into(), tint))
-            .or_insert_with_key(|(key, _)| {
-                let mut pixels = RgbaImage::new(64, 64);
-                if let Ok(name) = CString::new(key.as_str()) {
-                    // AppKit draws synchronously on the UI thread into this 64x64 BGRA buffer.
-                    unsafe {
-                        raster_icon(name.as_ptr(), pixels.as_mut_ptr(), 64);
-                    }
-                }
-                if tint != 0 {
-                    for p in pixels.pixels_mut() {
-                        p.0 = [tint as u8, (tint >> 8) as u8, (tint >> 16) as u8, p.0[3]];
-                    }
-                }
-                Arc::new(RenderImage::new([Frame::new(pixels)]))
-            })
+            .or_insert_with_key(|(key, _)| load_icon(key.as_str(), tint))
             .clone();
+        Self::paint(image, side)
+    }
+
+    fn paint(image: Arc<RenderImage>, side: f32) -> Div {
         // AppKit already decoded these pixels. Skip GPUI's file and URL image loaders.
         let icon = canvas(
             |_, _, _| (),
